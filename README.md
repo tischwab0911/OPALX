@@ -3,6 +3,7 @@
 ## Continuous Integration
 
 [![CPU Serial](https://github.com/OPALX-project/OPALX/actions/workflows/cpu-serial.yml/badge.svg)](https://github.com/OPALX-project/OPALX/actions/workflows/cpu-serial.yml)
+[![CPU Serial Smoke Tests](https://github.com/OPALX-project/OPALX/actions/workflows/smoke-tests.yml/badge.svg)](https://github.com/OPALX-project/OPALX/actions/workflows/smoke-tests.yml)
 [![CPU OpenMP](https://github.com/OPALX-project/OPALX/actions/workflows/cpu-openmp.yml/badge.svg)](https://github.com/OPALX-project/OPALX/actions/workflows/cpu-openmp.yml)
 [![GPU CUDA](https://github.com/OPALX-project/OPALX/actions/workflows/gpu-cuda.yml/badge.svg)](https://github.com/OPALX-project/OPALX/actions/workflows/gpu-cuda.yml)
 [![GPU HIP](https://github.com/OPALX-project/OPALX/actions/workflows/gpu-hip.yml/badge.svg)](https://github.com/OPALX-project/OPALX/actions/workflows/gpu-hip.yml)
@@ -11,7 +12,12 @@
     <img alt="CI/CD CSCS" height="20" src="https://my.cdash.org/img/cdash.svg">
 </a>
 
-OPALX uses GitHub Actions for required and non-required pull request checks. The compile CI workflows run on non-draft pull requests to `master` when the `compile-ci` label is selected. Required checks have to pass before a PR can be merged; non-required checks provide additional feedback but are not part of the required branch protection status checks.
+OPALX uses GitHub Actions to check pull requests to `master`. Checks run only on non-draft pull requests and only for the newest commit: a new push, or converting the pull request to draft, cancels checks that are still running.
+
+- `Check clang-format` and `CPU Serial` run on every non-draft pull request.
+- `CPU Serial Smoke Tests`, `CPU OpenMP`, `GPU CUDA`, `GPU HIP`, and `GPU SYCL` run only while the `smoke-compile-checks` label is set. Add the label when the change is ready for these checks; removing it cancels the running checks.
+
+The `Build & Unit Tests` job of `CPU Serial` is the only required check and has to pass before a PR can be merged. The other checks provide additional feedback.
 
 ### Formatting Checks
 
@@ -22,24 +28,46 @@ See [IPPL's formatting documentation](https://ippl-framework.github.io/Manual/se
 ### Compilation
 
 - `CPU Serial`: compiles debug OPALX and the unit tests with `PLATFORMS=SERIAL`. This check is **required**.
-- `CPU OpenMP`: compiles debug OPALX and the unit tests with `PLATFORMS=OPENMP`. This check is **required**.
-- `GPU CUDA`: compiles debug OPALX and the unit tests with CUDA for NVIDIA `AMPERE80`. This check is **required**.
-- `GPU HIP`: compiles debug OPALX and the unit tests with HIP for AMD `AMD_GFX90A`. This check is **required**.
-- `GPU SYCL`: compiles release OPALX and the unit tests with SYCL for Intel `INTEL_PVC`. This check is **not required**, because the CI runner can compile this configuration but cannot test it.
+- `CPU OpenMP`: compiles debug OPALX and the unit tests with `PLATFORMS=OPENMP`. This check needs the label and is **not required**.
+- `GPU CUDA`: compiles debug OPALX and the unit tests with CUDA for NVIDIA `AMPERE80`. This check needs the label and is **not required**.
+- `GPU HIP`: compiles debug OPALX and the unit tests with HIP for AMD `AMD_GFX90A`. This check needs the label and is **not required**.
+- `GPU SYCL`: compiles release OPALX and the unit tests with SYCL for Intel `INTEL_PVC`. This check needs the label and is **not required**.
+
+The GPU workflows only compile, because the CI runner cannot execute GPU code.
 
 ### Running Tests
 
 - Unit tests run with the `CPU Serial` build.
 - Unit tests run with the `CPU OpenMP` build.
-- A subset of fast regression tests from [OPALX-project/regression-tests-x](https://github.com/OPALX-project/regression-tests-x) runs with the `CPU Serial` binary and checks results against the tests' `.rt` metrics. The current regression subset is:
+- A subset of fast regression tests from [OPALX-project/regression-tests-x](https://github.com/OPALX-project/regression-tests-x) runs in `CPU Serial Smoke Tests` and checks results against the tests' `.rt` metrics. This workflow builds its own debug `PLATFORMS=SERIAL` binary without the unit tests, needs the label, and is **not required**. The current regression subset is:
   - `Drift-1-fromfile`
   - `Drift-4-multi-emit-open`
   - `FodoCell-fromfile`
+
+### Quick start with Docker
+
+A CPU (OpenMP) build of OPALX is published as a Docker image for x86-64 and
+ARM64. It runs on Linux, on Windows with WSL 2, and on Intel and Apple Silicon
+Macs, with nothing to compile. With [Docker](https://docs.docker.com/get-started/get-docker/)
+installed, this runs one of the [regression tests](https://github.com/OPALX-project/regression-tests-x):
+
+```bash
+git clone --depth=1 https://github.com/OPALX-project/regression-tests-x.git
+cd regression-tests-x/RegressionTests/Drift-1-fromfile
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/opalx-project/opalx:cpu Drift-1-fromfile.in --info 2
+```
+
+The results, such as `Drift-1-fromfile.stat`, are written next to the input
+file. To run your own input file, use the same command in its directory with
+its name. [docker/README.md](docker/README.md) covers MPI and OpenMP settings,
+image tags, building the image, a development container and a step-by-step
+guide for Macs.
 
 
 ## Manual and Documentation
 
 [OPALX documentation](https://opalx-project.github.io/opalx-manual)
+
 
 ## Dependencies
 
@@ -61,7 +89,7 @@ no separate LAPACK installation is needed. Select a non-default compiler with
 `-DCMAKE_Fortran_COMPILER=/path/to/compiler`.
 
 ```
-ippl/3.4.0
+ippl/3.5.0
 hdf5/1.10.8_slurm  
 H5hut/2.0.0rc6_slurm  
 gtest/1.13.0-1
@@ -161,7 +189,7 @@ Dependency version/ref options:
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `IPPL_GIT_TAG` | `3.4.0` | IPPL branch, tag, commit, or release version to fetch. Numeric release shorthand such as `3.4.0` is resolved to `IPPL-3.4.0` and `master` refers to the current IPPL master. |
+| `IPPL_GIT_TAG` | `master` | IPPL branch, tag, commit, or release version to fetch. Numeric release shorthand such as `3.5.0` is resolved to `IPPL-3.5.0`. |
 | `Kokkos_VERSION` | `5.2.0` | Kokkos version requested by IPPL. A plain version asks CMake to use an installed Kokkos of that version or newer; use `git.<tag>`, `git.<branch>`, or `git.<sha>` to request a source checkout ref. |
 | `Heffte_VERSION` | `2.4.0` | Heffte version requested by IPPL when FFT support is enabled. A plain version asks CMake to use an installed Heffte of that version or newer; use `git.<tag>`, `git.<branch>`, or `git.<sha>` to request a source checkout ref. |
 
@@ -223,3 +251,42 @@ srun ./opalx DriftTest-1.in  --info 10 --kokkos-map-device-id-by=mpi_rank
 ```
 
 The documentation has been moved to the [OPAL Landing Page](https://amas.pages.psi.ch/opal/).
+
+## TPS map library
+
+`src/tps` provides C++20 Taylor-series algebra, context-bearing polynomial maps,
+and immutable prepared maps for device evaluation. Include `<tps/tps.hpp>`;
+`OPALX::opalx` links `TPS::tps` publicly. The library reuses IPPL's Kokkos backend
+and uses Kokkos Kernels for dense linear algebra. OPALX uses first-order TPS for
+ordered segment-map composition and the COF linearization passed to eigenanalysis.
+The runtime beamline owns a complete immutable TPS pass, including ownerless
+field-tail segments; element attachments share segment handles with separate
+local ordinals. Reporting matrices are derived Jacobians. Finite-difference ray
+construction and Richardson refinement retain their existing algorithms. The 6D
+input solve and diagnostics use TPS/Kokkos host kernels with the existing pivot
+and condition policies.
+COF retains its existing Newton QR, LAPACK spectrum and full-tune winding policies.
+
+Host map construction, composition and analysis are serialized per MPI rank.
+Retained snapshots survive recalculation, but polynomial use ends at explicit
+`releaseTransferMapStorage()` or Kokkos finalization. Call the release function
+before IPPL finalization; a Kokkos hook also revokes payloads in retained handles.
+Prepared maps can be evaluated in parallel with separate workspace per particle.
+Coordinate/reference conversion, tracking orchestration, apertures and space-charge
+splitting remain OPALX integration tasks. Design reports and mathematical documentation
+are archived separately in `opalx-documents/prs/693/tps-docs`.
+Host algebra failures use OPALX's `OpalException` hierarchy: `CLRangeError` for
+indices/orders, `LogicalError` for incompatible dimensions/preconditions, and the
+existing divide/domain/format categories. `SingularMatrixError` derives from
+`ArithmeticError` and identifies singular or rejected-pivot LU factorizations.
+Catch `OpalException` explicitly; it does not derive from `std::exception`.
+Map/context validation retains standard exceptions and device evaluation returns
+status values. `TPS::tps` links the shared `opalx_exceptions` implementation.
+The repository license is provided in root `LICENSE`.
+The historical baseline remains in the standalone test bed; it is not built here.
+
+With `OPALX_ENABLE_UNIT_TESTS=ON`, run `ctest --test-dir <build> -L tps
+--output-on-failure`. This includes standalone numerical regressions, independent
+header compilation, and OPALX/IPPL integration on one and two MPI ranks.
+Configure `OPALX_BUILD_DOCS=ON` and build `tps_docs` or `opalx_docs` for HTML
+references under `<build>/docs/tps/html` and `<build>/docs/html`, respectively.

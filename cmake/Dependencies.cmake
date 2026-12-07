@@ -92,15 +92,15 @@ endif()
 # Disable compile time assert (used by IPPL)
 add_definitions (-DNOCTAssert)
 
-# Allow user to specify branch/tag, default to 3.4.0. Numeric release versions such as
-# 3.4.0 are accepted as shorthand for IPPL-3.4.0 and master refers to current IPPL master.
+# Allow user to specify branch/tag, default to master. Numeric release versions such as
+# 3.5.0 are accepted as shorthand for IPPL-3.5.0.
 # The Barnes-Hut solver needs the NBody module, which lives on the ippl-bh fork for now.
 if(OPALX_ENABLE_BH)
     set(_opalx_ippl_default_repository "https://github.com/tischwab0911/ippl-bh.git")
     set(_opalx_ippl_default_tag "opalx-bh")
 else()
     set(_opalx_ippl_default_repository "https://github.com/IPPL-framework/ippl.git")
-    set(_opalx_ippl_default_tag "3.4.0")
+    set(_opalx_ippl_default_tag "master")
 endif()
 set(IPPL_GIT_REPOSITORY "${_opalx_ippl_default_repository}" CACHE STRING "Git repository for IPPL")
 set(IPPL_GIT_TAG "${_opalx_ippl_default_tag}" CACHE STRING "Branch, tag, commit, or release version for IPPL")

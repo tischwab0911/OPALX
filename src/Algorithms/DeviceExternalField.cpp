@@ -1,11 +1,36 @@
 // Copyright (c) 2026, Paul Scherrer Institute, Villigen PSI, Switzerland
 #include "Algorithms/DeviceExternalField.h"
+#include <algorithm>
+#include <cmath>
+#include <typeinfo>
 #include "AbsBeamline/Multipole.h"
 #include "AbsBeamline/RBend.h"
 #include "AbsBeamline/SBend.h"
+#include "AbsBeamline/ScalingFFAMagnet.h"
 #include "AbsBeamline/VariableRFCavity.h"
 #include "Elements/OpalBeamline.h"
 #include "Utilities/OpalException.h"
+
+bool device_external::applyInBunchFrame(
+        ElementBase& element, const std::shared_ptr<ParticleContainer_t>& pc,
+        const CoordinateSystemTrafo& toLocal) {
+    // Exact dynamic types prevent bypassing a subclass's virtual apply contract.
+    if (typeid(element) == typeid(ScalingFFAMagnet)) {
+        const auto& magnet = static_cast<const ScalingFFAMagnet&>(element);
+        const auto config  = magnet.getConfig();
+        if (config.Bz_m != 0.)
+            scaling_ffa_detail::FieldEvaluator::evaluate(
+                    config, magnet.getEndField(), pc->R.getView(), pc->B.getView(), true,
+                    &pc->externalFieldScratch(), &toLocal);
+        return true;
+    }
+    if (typeid(element) == typeid(VariableRFCavity)) {
+        variable_rf_detail::FieldEvaluator::apply(
+                static_cast<const VariableRFCavity&>(element), pc, &toLocal);
+        return true;
+    }
+    return false;
+}
 
 std::vector<std::shared_ptr<ElementBase>> device_external::orderedCandidates(
         OpalBeamline& beamline, const std::set<std::shared_ptr<ElementBase>>& candidates) {
@@ -20,6 +45,56 @@ std::vector<std::shared_ptr<ElementBase>> device_external::orderedCandidates(
                 "DeviceExternalField::orderedCandidates",
                 "Candidate element is not a prepared beamline occurrence.");
     return ordered;
+}
+
+bool device_external::cyclotronSectorMayIntersect(
+        const Geometry& geometry, const CoordinateSystemTrafo& toLocal, const Vector& minimum,
+        const Vector& maximum) {
+    const double curvature = geometry.getCurvature();
+    const double radius    = 1.0 / curvature;
+    const double angle     = geometry.getArcLength() * curvature;
+    if (!std::isfinite(radius) || radius <= 0 || !std::isfinite(angle) || angle <= 0
+        || angle > std::acos(-1.0) + 1e-14)
+        return true;
+    double scale = std::max(1.0, radius);
+    for (unsigned d = 0; d < 3; ++d) {
+        if (!std::isfinite(minimum(d)) || !std::isfinite(maximum(d)) || minimum(d) > maximum(d))
+            return true;
+        scale = std::max(
+                {scale, std::abs(minimum(d)), std::abs(maximum(d)),
+                 std::abs(toLocal.getOrigin()(d))});
+    }
+    const double sine = std::sin(angle), cosine = std::cos(angle);
+    double maxEntrance = -std::numeric_limits<double>::infinity();
+    double maxExit     = maxEntrance;
+    for (unsigned corner = 0; corner < 8; ++corner) {
+        Vector point;
+        for (unsigned d = 0; d < 3; ++d)
+            point(d) = (corner & (1u << d)) ? maximum(d) : minimum(d);
+        const Vector local = toLocal.transformTo(point);
+        if (!std::isfinite(local(0)) || !std::isfinite(local(2))) return true;
+        maxEntrance = std::max(maxEntrance, local(2));
+        maxExit     = std::max(maxExit, sine * (local(0) + radius) - cosine * local(2));
+    }
+    const double margin = 64 * std::numeric_limits<double>::epsilon() * scale;
+    return maxEntrance >= -margin && maxExit >= -margin;
+}
+
+std::set<std::shared_ptr<ElementBase>> device_external::selectCyclotronCandidates(
+        const ElementList& sectors, const CoordinateSystemTrafo& toLab, const Vector& minimum,
+        const Vector& maximum, std::set<std::shared_ptr<ElementBase>> mapped) {
+    for (auto it = mapped.begin(); it != mapped.end();) {
+        if ((*it)->getType() == ElementType::CYCLOTRONSECTOR)
+            it = mapped.erase(it);
+        else
+            ++it;
+    }
+    for (const auto& sector : sectors) {
+        const auto frame = sector->getMisalignment() * (sector->getCSTrafoGlobal2Local() * toLab);
+        if (cyclotronSectorMayIntersect(sector->getGeometry(), frame, minimum, maximum))
+            mapped.insert(sector);
+    }
+    return mapped;
 }
 
 const char* device_external::Builder::unsupportedReason(const ElementBase& element) {
@@ -41,6 +116,10 @@ const char* device_external::Builder::unsupportedReason(const ElementBase& eleme
                        ? nullptr
                        : "Device RF boundary control requires finite positive dimensions: ";
     }
+    // This host-side whitelist validates the value-only GPU descriptor schema.
+    // Field evaluation itself remains polymorphic through the existing element
+    // kernels. Adding a descriptor capability hook to every host element is a
+    // broader interface change; do not replace device snapshots with host pointers.
     const auto higherBendComponents = [](const auto& magnet) {
         for (int n = 2; n < magnet.maxNormal_m; ++n)
             if (magnet.normalComponentsHost_m(n) != 0) return true;
@@ -50,6 +129,7 @@ const char* device_external::Builder::unsupportedReason(const ElementBase& eleme
     };
     bool higher = false;
     switch (element.getType()) {
+        case ElementType::SCALINGFFAMAGNET:
         case ElementType::DRIFT:
         case ElementType::MARKER:
         case ElementType::MONITOR:
@@ -118,6 +198,13 @@ device_external::Lattice device_external::Builder::build(OpalBeamline& beamline)
                     out.bend.quadSkew     = magnet.getSkewComponent(1);
                     break;
                 }
+                case ElementType::SCALINGFFAMAGNET:
+                    out.kind = Element::ScalingFFA;
+                    out.ffa  = dynamic_cast<const ScalingFFAMagnet&>(*element).getConfig();
+                    // The production ring path evaluates the original batched Enge/Tanh
+                    // kernel. Do not silently use the simplified field oracle for FFAs.
+                    result.fieldOracleSupported = false;
+                    break;
                 case ElementType::SBEND:
                     out.kind = Element::SectorBend;
                     out.bend = dynamic_cast<const SBend&>(*element).makeFieldInputs();

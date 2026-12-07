@@ -204,7 +204,6 @@ namespace opalx::spacecharge {
                 f(R(i));
             }
             Kokkos::deep_copy(particles.R.getView(), R);
-            particles.markMomentsDirty();
         }
 
         /** @brief Reference field with a grounded plane: every particle has a mirror image
@@ -490,7 +489,6 @@ namespace opalx::spacecharge {
                     Kokkos::deep_copy(particles.R.getView(), R);
                     Kokkos::deep_copy(particles.P.getView(), P);
                     Kokkos::deep_copy(particles.dt.getView(), dt);
-                    particles.markMomentsDirty();
                 }
 
                 SpaceChargeSolveResult solve(
@@ -561,7 +559,6 @@ namespace opalx::spacecharge {
                 Kokkos::deep_copy(reference.R.getView(), R);
                 Kokkos::deep_copy(reference.P.getView(), P);
                 Kokkos::deep_copy(reference.dt.getView(), kTimeStep);
-                reference.updateMoments();
                 const std::array containers{&reference};
                 CartesianPIC3DAlgorithm open(
                         pic, containers,
@@ -1185,7 +1182,6 @@ namespace opalx::spacecharge {
                     }
                 }
                 Kokkos::deep_copy(run.particles.R.getView(), R);
-                run.particles.markMomentsDirty();
             }
             const std::size_t steps = 10;
             for (std::size_t step = 0; step < steps; ++step) {
@@ -1324,7 +1320,6 @@ namespace opalx::spacecharge {
                 Kokkos::deep_copy(reference.R.getView(), R);
                 Kokkos::deep_copy(reference.P.getView(), Vector(0.0));
                 Kokkos::deep_copy(reference.dt.getView(), kTimeStep);
-                reference.updateMoments();
                 const std::array containers{&reference};
                 CartesianPIC3DAlgorithm open(
                         pic, containers,

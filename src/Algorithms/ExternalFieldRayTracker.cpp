@@ -2,6 +2,7 @@
 #include "Algorithms/ExternalFieldRayTracker.h"
 #include <algorithm>
 #include <cmath>
+#include "AbsBeamline/CyclotronSector.h"
 #include "Algorithms/CompensatedSum.h"
 #include "Algorithms/OrbitThreaderDiagnostics.h"
 #include "Algorithms/PartData.h"
@@ -13,36 +14,79 @@ namespace {
     using State  = ExternalFieldRayTracker::State;
     using Fields = ExternalFieldRayTracker::FieldEvaluator;
 
+    // Independently transformed half-open ends can both contain a point by a few
+    // ulps. Recognize only an aligned exit/entrance pair at machine resolution;
+    // resolved overlap and intersecting/tilted support planes are still rejected.
+    bool roundoffJoin(
+            const State& ray, const ElementBase& exit, const ElementBase& entrance, bool body) {
+        const auto ordinary = [](ElementType type) {
+            return type == ElementType::DRIFT || type == ElementType::MULTIPOLE
+                   || type == ElementType::SBEND || type == ElementType::RBEND;
+        };
+        if (!ordinary(exit.getType()) || !ordinary(entrance.getType())) return false;
+        struct End {
+            double distance;
+            Vector_t<double, 3> normal;
+        };
+        const double tolerance = 64 * std::numeric_limits<double>::epsilon()
+                                 * std::max(1., euclidean_norm(ray.position));
+        const auto endpoint = [&](const ElementBase& element, bool atExit) {
+            double begin = 0, end = element.getGeometry().getElementLength();
+            if (!body) element.getFieldExtent(begin, end);
+            const auto transform = element.getCSTrafoGlobal2Local();
+            const auto local     = transform.transformTo(ray.position);
+            const auto& geometry = element.getGeometry();
+            const bool bend      = geometry.kind() == GeometryKind::SBend;
+            const auto arc =
+                    bend ? GeometryHelper::toBendArcCoords(
+                                   local, geometry.getCurvature(), geometry.getElementLength())
+                         : local;
+            const double s     = atExit ? end : begin;
+            const double angle = bend ? geometry.getCurvature() * s : 0;
+            return End{
+                    arc[2] - s, transform.rotateFrom(
+                                        Vector_t<double, 3>(-std::sin(angle), 0, std::cos(angle)))};
+        };
+        const auto left = endpoint(exit, true), right = endpoint(entrance, false);
+        return std::abs(left.distance) <= tolerance && std::abs(right.distance) <= tolerance
+               && euclidean_norm(Vector_t<double, 3>(left.normal - right.normal))
+                          <= 64 * std::numeric_limits<double>::epsilon();
+    }
+
     // Each k holds h*f for (r[3], u[3], s), avoiding sums of large SI derivatives.
     template <unsigned Stages>
     State rkAdvance(
             const State& initial, double h, const Fields& fields, const PartData& reference,
-            const external_field_rk::Tableau<Stages>& table, bool& hitMaterial) {
-        std::array<std::array<double, 7>, Stages> k{};
-        const auto combine = [&](const auto& weights, unsigned count, double fraction) {
-            State ray = initial;
+            const external_field_rk::Tableau<Stages>& table, bool& hitMaterial,
+            State* midpoint = nullptr) {
+        constexpr unsigned WorkStages = Stages == 12 ? 16 : Stages;
+        std::array<std::array<double, 7>, WorkStages> k{};
+        const auto sum = [&](const auto& weights, unsigned count) {
             std::array<double, 7> increment{}, correction{};
             for (unsigned j = 0; j < count; ++j)
                 for (unsigned d = 0; d < 7; ++d)
                     compensated::add(weights[j] * k[j][d], increment[d], correction[d]);
+            for (unsigned d = 0; d < 7; ++d)
+                increment[d] -= correction[d];
+            return increment;
+        };
+        const auto displace = [&](const auto& increment, double fraction) {
+            State ray = initial;
             for (unsigned d = 0; d < 3; ++d) {
-                compensated::add(
-                        increment[d] - correction[d], ray.position(d), ray.positionCorrection(d));
-                ray.momentum(d) += increment[d + 3] - correction[d + 3];
+                compensated::add(increment[d], ray.position(d), ray.positionCorrection(d));
+                ray.momentum(d) += increment[d + 3];
             }
-            compensated::add(
-                    increment[6] - correction[6], ray.pathLength, ray.pathLengthCorrection);
+            compensated::add(increment[6], ray.pathLength, ray.pathLengthCorrection);
             compensated::add(fraction * h, ray.time, ray.timeCorrection);
             return ray;
         };
-        const double force = h * reference.getQ() * Physics::c / reference.getM();
-        for (unsigned i = 0; i < Stages; ++i) {
-            const State ray = combine(table.a[i], i, table.c[i]);
+        const double force  = h * reference.getQ() * Physics::c / reference.getM();
+        const auto evaluate = [&](const State& ray, unsigned i) {
             Vector_t<double, 3> electric(0.0), magnetic(0.0);
             orbit_threader_diagnostics::count(&orbit_threader_diagnostics::Work::fieldSamples);
             if (fields(ray, electric, magnetic)) {
                 hitMaterial = true;
-                return ray;
+                return;
             }
             const double gamma                 = std::sqrt(1.0 + dot(ray.momentum, ray.momentum));
             const Vector_t<double, 3> velocity = (Physics::c / gamma) * ray.momentum;
@@ -52,8 +96,44 @@ namespace {
                 k[i][d + 3] = du(d);
             }
             k[i][6] = h * euclidean_norm(velocity);
+        };
+        for (unsigned i = 0; i < Stages; ++i) {
+            const State ray = displace(sum(table.a[i], i), table.c[i]);
+            evaluate(ray, i);
+            if (hitMaterial) return ray;
         }
-        return combine(table.b, Stages, 1.0);
+        const auto delta = sum(table.b, Stages);
+        const State end  = displace(delta, 1.0);
+        if constexpr (Stages == 12) {
+            if (midpoint) {
+                // Standard seventh-order DOP853 dense output: one endpoint RHS
+                // and three extra stages reuse the twelve endpoint stages.
+                evaluate(end, 12);
+                if (hitMaterial) return end;
+                for (unsigned i = 13; i < 16; ++i) {
+                    const State ray = displace(
+                            sum(external_field_rk::dop853DenseA[i - 13], i),
+                            external_field_rk::dop853DenseC[i - 13]);
+                    evaluate(ray, i);
+                    if (hitMaterial) return ray;
+                }
+                std::array<std::array<double, 7>, 7> f{};
+                f[0] = delta;
+                for (unsigned d = 0; d < 7; ++d) {
+                    f[1][d] = k[0][d] - delta[d];
+                    f[2][d] = 2 * delta[d] - (k[0][d] + k[12][d]);
+                }
+                for (unsigned i = 0; i < 4; ++i)
+                    f[3 + i] = sum(external_field_rk::dop853DenseD[i], 16);
+                std::array<double, 7> half{};
+                // At theta=1/2 both alternating Horner factors equal 1/2.
+                for (int i = 6; i >= 0; --i)
+                    for (unsigned d = 0; d < 7; ++d)
+                        half[d] = 0.5 * (half[d] + f[i][d]);
+                *midpoint = displace(half, 0.5);
+            }
+        }
+        return end;
     }
 }  // namespace
 
@@ -82,8 +162,12 @@ std::string ExternalFieldRayTracker::integrationMethodName(const IntegrationMeth
 }
 
 ExternalFieldRayTracker::ExternalFieldRayTracker(
-        OpalBeamline& beamline, const PartData& reference, const IntegrationMethod method)
-    : beamline_m(beamline), reference_m(reference), integrationMethod_m(method) {
+        OpalBeamline& beamline, const PartData& reference, const IntegrationMethod method,
+        bool requireIsolatedFields)
+    : beamline_m(beamline),
+      reference_m(reference),
+      integrationMethod_m(method),
+      requireIsolatedFields_m(requireIsolatedFields) {
     integrationMethodName(method);  // Validate even when no ray will be advanced.
     for (const auto& element : beamline_m.getElements()) {
         if (element->getType() == ElementType::MARKER || element->getType() == ElementType::MONITOR)
@@ -98,6 +182,72 @@ ExternalFieldRayTracker::ExternalFieldRayTracker(
         if (bodyLength > 0.0)
             maximumStep_m = std::min(maximumStep_m, bodyLength / (4.0 * Physics::c));
     }
+}
+
+bool ExternalFieldRayTracker::evaluateFields(
+        const State& ray, const ElementSet& selected, Vector_t<double, 3>& electric,
+        Vector_t<double, 3>& magnetic) const {
+    using namespace orbit_threader_diagnostics;
+    const auto diagnostic = [](const auto& element) {
+        return element->getType() == ElementType::MARKER
+               || element->getType() == ElementType::MONITOR;
+    };
+    if (requireIsolatedFields_m) {
+        const auto check = [&](const ElementSet& elements, const char* selection, bool body) {
+            std::array<const ElementBase*, 2> pair{};
+            unsigned size = 0;
+            for (const auto& element : elements)
+                if (!diagnostic(element)) {
+                    if (size < 2) pair[size] = element.get();
+                    ++size;
+                }
+            if (size == 2
+                && (roundoffJoin(ray, *pair[0], *pair[1], body)
+                    || roundoffJoin(ray, *pair[1], *pair[0], body)))
+                return;
+            unsigned count = 0;
+            for (const auto& element : elements) {
+                if (diagnostic(element)) continue;
+                if (++count > 1 || element->getType() == ElementType::RFCAVITY
+                    || element->getType() == ElementType::TRAVELINGWAVE) {
+                    std::string names;
+                    for (const auto& member : elements)
+                        if (!diagnostic(member)) names += " " + member->getName();
+                    throw OpalException(
+                            "ExternalFieldRayTracker",
+                            std::string(
+                                    "Analytic SC transport requires isolated non-RF elements; "
+                                    "overlaps are deferred. ")
+                                    + selection + " rejected at (" + std::to_string(ray.position[0])
+                                    + "," + std::to_string(ray.position[1]) + ","
+                                    + std::to_string(ray.position[2]) + ") elements:" + names);
+                }
+            }
+        };
+        check(selected, "Field support", false);
+        check(beamline_m.getBodyElements(ray.position), "Nominal body", true);
+    }
+    for (const auto& element : selected) {
+        if (diagnostic(element)) continue;
+        const auto localR = beamline_m.transformToLocalCS(element, ray.position);
+        const auto localP = beamline_m.rotateToLocalCS(element, ray.momentum);
+        Vector_t<double, 3> localE(0.0), localB(0.0);
+        count(&Work::elementFields);
+        if (element->applyToReferenceParticle(localR, localP, ray.time, localE, localB))
+            return true;
+        electric += beamline_m.rotateFromLocalCS(element, localE);
+        magnetic += beamline_m.rotateFromLocalCS(element, localB);
+    }
+    return false;
+}
+
+void ExternalFieldRayTracker::sampleExternalFields(
+        const State& ray, Vector_t<double, 3>& electric, Vector_t<double, 3>& magnetic) const {
+    electric = magnetic = Vector_t<double, 3>(0.0);
+    orbit_threader_diagnostics::count(&orbit_threader_diagnostics::Work::fieldSamples);
+    if (evaluateFields(ray, beamline_m.getElements(ray.position), electric, magnetic))
+        throw OpalException(
+                "ExternalFieldRayTracker::sampleExternalFields", "Reference hits material.");
 }
 
 ExternalFieldRayTracker::Step ExternalFieldRayTracker::step(
@@ -121,18 +271,18 @@ ExternalFieldRayTracker::Step ExternalFieldRayTracker::rungeKuttaStep(
     result.midpoint = result.end = initial;
     result.duration              = dt;
     if (dt == 0.0) return result;
-    const auto integrate = [&](double h) {
-        if (integrationMethod_m == IntegrationMethod::RK4)
-            return rkAdvance(
-                    initial, h, fields, reference_m, external_field_rk::rk4, result.hitMaterial);
-        return rkAdvance(
-                initial, h, fields, reference_m, external_field_rk::dop853, result.hitMaterial);
-    };
-    result.end = integrate(dt);
-    if (result.hitMaterial) return result;
-    // An independent half-duration solve supplies a same-order diagnostic midpoint.
-    // It is not composed into the endpoint: nominal DT retains its usual meaning.
-    result.midpoint = integrate(0.5 * dt);
+    if (integrationMethod_m == IntegrationMethod::DOP853) {
+        result.end = rkAdvance(
+                initial, dt, fields, reference_m, external_field_rk::dop853, result.hitMaterial,
+                &result.midpoint);
+    } else {
+        result.end = rkAdvance(
+                initial, dt, fields, reference_m, external_field_rk::rk4, result.hitMaterial);
+        if (result.hitMaterial) return result;
+        // Independent RK4 half solve; it is not composed into the endpoint.
+        result.midpoint = rkAdvance(
+                initial, 0.5 * dt, fields, reference_m, external_field_rk::rk4, result.hitMaterial);
+    }
     if (result.hitMaterial) return result;
     orbit_threader_diagnostics::count(&orbit_threader_diagnostics::Work::fieldSamples);
     result.hitMaterial = fields(result.midpoint, result.electric, result.magnetic);
@@ -251,31 +401,40 @@ ExternalFieldRayTracker::State ExternalFieldRayTracker::advanceRecursive(
         count(&Work::membershipReuses);
     }
     const auto& initialSet = *initialElements;
-    bool crossedSupport    = false;
+    bool crossedSupport = false, crossedInterpolation = false;
+    const auto differentCell = [&](const State& ray) {
+        if (integrationMethod_m == IntegrationMethod::BORIS) return false;
+        for (const auto& element : initialSet) {
+            if (const auto* sector = dynamic_cast<const CyclotronSector*>(element.get())) {
+                const auto a = sector->interpolationCell(
+                        beamline_m.transformToLocalCS(element, initial.position));
+                const auto b = sector->interpolationCell(
+                        beamline_m.transformToLocalCS(element, ray.position));
+                if (a[0] != b[0] || a[1] != b[1]) return true;
+            }
+        }
+        return false;
+    };
     const auto trial = step(initial, dt, [&](const State& ray, auto& electric, auto& magnetic) {
         const auto stageSet = beamline_m.getElements(ray.position);
         crossedSupport      = crossedSupport || stageSet != initialSet;
-        for (const auto& element : stageSet) {
-            if (element->getType() == ElementType::MARKER
-                || element->getType() == ElementType::MONITOR)
-                continue;
-            const auto localR = beamline_m.transformToLocalCS(element, ray.position);
-            const auto localP = beamline_m.rotateToLocalCS(element, ray.momentum);
-            Vector_t<double, 3> localE(0.0), localB(0.0);
-            count(&Work::elementFields);
-            if (element->applyToReferenceParticle(localR, localP, ray.time, localE, localB))
-                return true;
-            electric += beamline_m.rotateFromLocalCS(element, localE);
-            magnetic += beamline_m.rotateFromLocalCS(element, localB);
-        }
-        return false;
+        // Bilinear maps are smooth only within a grid cell. Resolve derivative breaks
+        // with existing event subdivision so FD rays do not accumulate different
+        // unresolved quadrature errors inside one element. Particle Boris is unchanged.
+        if (!resolved && !crossedSupport && !crossedInterpolation)
+            crossedInterpolation = differentCell(ray);
+        return evaluateFields(ray, stageSet, electric, magnetic);
     });
-    // Preserve the original query's short circuit. Only this trial's accepted
-    // endpoint can become a sibling's start; a rejected trial follows another path.
+    // Preserve the original lookup short circuit and accepted-endpoint cache.
+    // RK4's last stage is not its true endpoint; check the endpoint cell as well.
     std::optional<ElementSet> endElements;
-    if (!resolved && !crossedSupport) endElements = beamline_m.getElements(trial.end.position);
-    if (!resolved && (crossedSupport || initialSet != *endElements)) {
-        count(&Work::supportSplits);
+    if (!resolved && !crossedSupport && !crossedInterpolation) {
+        endElements    = beamline_m.getElements(trial.end.position);
+        crossedSupport = initialSet != *endElements;
+        if (!crossedSupport) crossedInterpolation = differentCell(trial.end);
+    }
+    if (!resolved && (crossedSupport || crossedInterpolation)) {
+        count(crossedSupport ? &Work::supportSplits : &Work::interpolationSplits);
         return split(initialElements);
     }
     if (trial.hitMaterial) {

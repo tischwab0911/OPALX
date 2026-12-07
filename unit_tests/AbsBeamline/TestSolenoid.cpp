@@ -26,6 +26,8 @@
 
 #include "gtest/gtest.h"
 
+#include "../TemporaryDirectory.h"
+
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -41,7 +43,6 @@ protected:
         ippl::initialize(argc, argv);
         gmsg                = new Inform(nullptr, -1);
         Options::enableHDF5 = false;
-        std::filesystem::create_directories("data");
     }
 
     static void TearDownTestSuite() {
@@ -51,18 +52,23 @@ protected:
     }
 
     void SetUp() override {
+        oldInputFn_                       = OpalData::getInstance()->getInputFn();
         Options::enableLinearTransferMaps = false;
-        const auto* info                  = ::testing::UnitTest::GetInstance()->current_test_info();
-        testStem_                         = std::string("solenoid_") + info->name();
+        directory_.create("opalx-solenoid");
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        // Give diagnostic writers an absolute stem so their files stay in this directory.
+        testStem_ = (directory_.path() / (std::string("solenoid_") + info->name())).string();
         OpalData::getInstance()->storeInputFn(testStem_ + ".opal");
         OpalData::getInstance()->setOpenMode(OpalData::OpenMode::WRITE);
-        cleanupOutputs();
     }
 
     void TearDown() override {
         Options::enableLinearTransferMaps = false;
         Fieldmap::freeMap(fieldmapFile_.string());
-        cleanupOutputs();
+        dataSink_m.reset();
+        fsCmdBase_m.reset();
+        OpalData::getInstance()->storeInputFn(oldInputFn_);
+        directory_.reset();
     }
 
     class TestableFieldSolverCmd : public FieldSolverCmd {
@@ -113,7 +119,7 @@ protected:
     std::filesystem::path writeXZFieldmap(
             const std::string& filename, double zBeginCm, double zEndCm, int nz, double rBeginCm,
             double rEndCm, int nr, double bzValue = 1.0, double brValue = 0.0) {
-        fieldmapFile_ = std::filesystem::path("data") / filename;
+        fieldmapFile_ = directory_.path() / filename;
         std::ofstream out(fieldmapFile_);
         out << "2DMagnetoStatic XZ\n";
         out << zBeginCm << " " << zEndCm << " " << nz - 1 << "\n";
@@ -126,21 +132,7 @@ protected:
         return fieldmapFile_;
     }
 
-    std::filesystem::path outputPath(const std::string& suffix) const {
-        return std::filesystem::path("data") / (testStem_ + suffix);
-    }
-
-    void cleanupOutputs() const {
-        std::filesystem::remove(outputPath("_ElementPositions.txt"));
-        std::filesystem::remove(outputPath("_ElementPositions.py"));
-        std::filesystem::remove(outputPath("_ElementPositions.sdds"));
-        std::filesystem::remove(outputPath("_ElementPositions.vtk"));
-        std::filesystem::remove(outputPath("_ElementPositions.html"));
-        std::filesystem::remove(outputPath("_ElementPositions.gpl"));
-        if (!fieldmapFile_.empty()) {
-            std::filesystem::remove(fieldmapFile_);
-        }
-    }
+    std::filesystem::path outputPath(const std::string& suffix) const { return testStem_ + suffix; }
 
     static std::tuple<double, double, double> parsePositionLine(const std::string& line) {
         const auto quote = line.rfind('"');
@@ -161,6 +153,8 @@ protected:
         return tokens;
     }
 
+    opalx::test::TemporaryDirectory directory_;
+    std::string oldInputFn_;
     std::string testStem_;
     std::filesystem::path fieldmapFile_;
     std::shared_ptr<FieldSolverCmd> fsCmdBase_m;
@@ -327,13 +321,16 @@ TEST_F(SolenoidPlacementTest, LinearTransferMapUsesTabulatedFieldMap) {
     ASSERT_EQ(elements.size(), 1u);
     const auto& maps = (*elements.begin())->getLinearTransferMaps();
     ASSERT_EQ(maps.size(), 1u);
-    EXPECT_NEAR(maps.front().exit.pathLength - maps.front().entrance.pathLength, 0.2, 2.0e-5);
+    EXPECT_NEAR(
+            maps.front().map->metadata().exit.pathLength
+                    - maps.front().map->metadata().entrance.pathLength,
+            0.2, 2.0e-5);
     double transverseCoupling = 0.0;
     for (int row = 0; row < 4; ++row) {
         for (int column = 0; column < 4; ++column) {
-            ASSERT_TRUE(std::isfinite(maps.front().matrix(row, column)));
+            ASSERT_TRUE(std::isfinite(maps.front().map->matrix()(row, column)));
             if ((row < 2) != (column < 2)) {
-                transverseCoupling += std::abs(maps.front().matrix(row, column));
+                transverseCoupling += std::abs(maps.front().map->matrix()(row, column));
             }
         }
     }
@@ -495,20 +492,25 @@ TEST_F(SolenoidPlacementTest, RFCavityMeshesAsBulgedCellStructure) {
     EXPECT_NE(script.find("numVertices = [1008]"), std::string::npos);
 }
 
-TEST_F(SolenoidPlacementTest, TravelingWaveMeshesAsPeriodicStructure) {
+TEST_F(SolenoidPlacementTest, TravelingWaveExportUsesConfiguredCellCount) {
     TravelingWaveRep travelingWave("TW1");
     travelingWave.getGeometry().setElementLength(0.8);
     travelingWave.setElementPosition(0.0);
     travelingWave.setAperture(ApertureType::ELLIPTICAL, std::vector<double>{0.02, 0.03, 1.0});
 
-    MeshGenerator mesh;
-    mesh.add(travelingWave);
-    mesh.write(testStem_);
+    for (const auto& [cells, vertices] : std::vector<std::pair<int, int>>{{2, 1548}, {26, 15372}}) {
+        SCOPED_TRACE(cells);
+        travelingWave.setNumCells(cells);
+        MeshGenerator mesh;
+        mesh.add(travelingWave);
+        mesh.write(testStem_);
 
-    std::ifstream py(outputPath("_ElementPositions.py"));
-    ASSERT_TRUE(py.is_open());
-    const std::string script(
-            (std::istreambuf_iterator<char>(py)), std::istreambuf_iterator<char>());
-    EXPECT_NE(script.find("color = [7]"), std::string::npos);
-    EXPECT_NE(script.find("numVertices = [1152]"), std::string::npos);
+        std::ifstream py(outputPath("_ElementPositions.py"));
+        ASSERT_TRUE(py.is_open());
+        const std::string script(
+                (std::istreambuf_iterator<char>(py)), std::istreambuf_iterator<char>());
+        EXPECT_NE(script.find("color = [7]"), std::string::npos);
+        EXPECT_NE(
+                script.find("numVertices = [" + std::to_string(vertices) + "]"), std::string::npos);
+    }
 }

@@ -1353,7 +1353,6 @@ namespace opalx::spacecharge {
         primary_m->replaceLocalCount(nOwned);
         const double sign = primary_m->getChargePerParticle() < 0.0 ? -1.0 : 1.0;
         copyBackParticles(*bh_m, *primary_m, sign, stretch, allSources);
-        primary_m->markMomentsDirty();
     }
 
     template <class Precision>

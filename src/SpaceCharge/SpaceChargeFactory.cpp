@@ -3,6 +3,7 @@
 #include "SpaceCharge/SpaceChargeFactory.h"
 
 #include "PartBunch/PartBunch.h"
+#include "SpaceCharge/Analytic3D/CoastingKvAlgorithm.h"
 #include "SpaceCharge/CartesianPIC3D/CartesianPIC3DAlgorithm.h"
 #include "SpaceCharge/FFT2D5/FFT2D5Algorithm.h"
 #ifdef OPALX_ENABLE_BH
@@ -58,6 +59,9 @@ namespace opalx::spacecharge {
                     "makeSpaceChargeSolver",
                     "FIELDSOLVER TYPE=BH requires OPALX built with -DOPALX_ENABLE_BH=ON.");
 #endif
+        } else if (const auto* kv = std::get_if<CoastingKvConfig>(&config)) {
+            if (particles.size() != 1) throw OpalException("KV", "Requires exactly one container.");
+            algorithm = std::make_unique<CoastingKvAlgorithm>(*kv, *particles.front());
         } else {
             algorithm = std::make_unique<FFT2D5Algorithm>(
                     std::get<FFT2D5Config>(std::move(config)), particles, bunchState);

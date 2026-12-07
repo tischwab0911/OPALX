@@ -37,6 +37,7 @@ namespace opalx::spacecharge {
                 case FieldSolverCmdType::P3M:
                     return PoissonSolverType::P3M;
                 case FieldSolverCmdType::FFT2D5:
+                case FieldSolverCmdType::KV:
                 case FieldSolverCmdType::BH:
                     break;
             }
@@ -353,6 +354,55 @@ namespace opalx::spacecharge {
             return config;
         }
 
+        if (solverType == FieldSolverCmdType::KV) {
+            for (const char* attribute :
+                 {"NX",
+                  "NY",
+                  "NZ",
+                  "PARFFTX",
+                  "PARFFTY",
+                  "PARFFTZ",
+                  "BBOXINCR",
+                  "BINS",
+                  "BCFFTX",
+                  "BCFFTY",
+                  "BCFFTZ",
+                  "GREENSF",
+                  "RCUT",
+                  "RCUT_CELLS",
+                  "REPEATS",
+                  "REPEAT_SPACING",
+                  "PERIODICBOX",
+                  "FFT2D5MODEL",
+                  "PIPEMODE",
+                  "BEAMR",
+                  "CLOSEDRING",
+                  "PIPESIZEX",
+                  "PIPESIZEY",
+                  "REFPATHFNAME",
+                  "SCATTERLONGITUDINALLY"}) {
+                const auto* value = fieldSolver.findAttribute(attribute);
+                if (!value)
+                    throw OpalException(
+                            "FIELDSOLVER",
+                            std::string("Unknown internal KV attribute: ") + attribute);
+                if (!value->defaultUsed())
+                    throw OpalException(
+                            "FIELDSOLVER", std::string("KV does not support ") + attribute + ".");
+            }
+            if (buildDirichletPlaneConfig(emissionSources).enabled()
+                || Options::loadBalancingPairWeight > 0)
+                throw OpalException(
+                        "FIELDSOLVER", "KV supports no image planes or P3M load weights.");
+            CoastingKvConfig values;
+            values.current           = fieldSolver.getCoastingCurrent();
+            SpaceChargeConfig config = values;
+            validateSpaceChargeConfig(config);
+            return config;
+        }
+        if (!fieldSolver.findAttribute("CURRENT")->defaultUsed())
+            throw OpalException("FIELDSOLVER", "CURRENT requires TYPE=KV.");
+
         const std::array<std::size_t, 3> meshSize{
                 convertMeshSize(fieldSolver.getNX(), "NX"),
                 convertMeshSize(fieldSolver.getNY(), "NY"),
@@ -363,9 +413,18 @@ namespace opalx::spacecharge {
         grid.decomposition              = {decomposition[0], decomposition[1], decomposition[2]};
         grid.boundingBoxIncreasePercent = fieldSolver.getBoxIncr();
 
+        if (fieldSolver.hasFFT2D5Model() && solverType != FieldSolverCmdType::FFT2D5) {
+            throw OpalException("buildSpaceChargeConfig", "FFT2D5MODEL requires TYPE=FFT2D5.");
+        }
         if (solverType == FieldSolverCmdType::FFT2D5) {
-            if (ippl::Comm->size() != 1) {
-                throw OpalException("buildSpaceChargeConfig", "FFT2D5 supports only one MPI rank.");
+            if (fieldSolver.getFFT2D5Model() != "ORIGINAL") {
+                throw OpalException(
+                        "buildSpaceChargeConfig", "Only FFT2D5MODEL=ORIGINAL is supported.");
+            }
+            // Asks IPPL for the rank count only without PARFFTZ, so the default needs no MPI.
+            if (!grid.decomposition[2] && ippl::Comm->size() > 1) {
+                throw OpalException(
+                        "buildSpaceChargeConfig", "Multiple FFT2D5 ranks require PARFFTZ=TRUE.");
             }
             const auto binsName = fieldSolver.getBinsName();
             if (!binsName.empty() && binsName != "NONE") {
@@ -400,7 +459,9 @@ namespace opalx::spacecharge {
             values.closedRing            = fieldSolver.getClosedRing();
             values.scatterLongitudinally = fieldSolver.getScatterLongitudinally();
             values.referencePathFile     = resolveReferencePath(fieldSolver);
-            SpaceChargeConfig config     = std::move(values);
+            // Without --2D5BatchSize the option is 0 and the default batch applies.
+            if (Options::fft2d5BatchSize > 0) values.sliceBatchSize = Options::fft2d5BatchSize;
+            SpaceChargeConfig config = std::move(values);
             validateSpaceChargeConfig(config);
             return config;
         }
@@ -426,6 +487,9 @@ namespace opalx::spacecharge {
                 fieldSolver.hasP3MCutoffCells()
                 || (values.backend == PoissonSolverType::P3M && !fieldSolver.hasP3MCutoff());
         values.p3mCutoffCells = meshTiedCutoff ? fieldSolver.getP3MCutoffCells() : 0.0;
+        values.repeatCount    = fieldSolver.getRepeatCount();
+        values.repeatSpacing  = fieldSolver.getRepeatSpacing();
+        values.periodicBox    = fieldSolver.getPeriodicBox();
         values.binning        = buildBinningConfig(fieldSolver.getBinningCmd());
         values.repartitionFrequency =
                 Options::repartFreq > 0 ? static_cast<std::size_t>(Options::repartFreq) : 0;
