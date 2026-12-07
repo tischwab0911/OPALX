@@ -460,20 +460,31 @@ void TrackRun::execute() {
     const bool isRestart = opal_m->inRestartRun();
     if (isRestart) {
         opal_m->setOpenMode(OpalData::OpenMode::APPEND);
+        // A restart restores the particles and does not set up the emission sources again. That is exact for
+        // time-dependent or delayed sources only if they had emitted everything when the checkpoint was written
+        // (ParallelTracker records it as EmissionComplete); otherwise the remaining particles would be lost.
+        const auto checkpoint = CheckpointFile::inspect(opal_m->getRestartFileName());
+        bool emittingSources  = false;
         for (size_t i = 0; i < emissionSourcesLists.size(); ++i) {
             for (const EmissionSource* source : emissionSourcesLists[i]) {
                 Distribution* distribution = Distribution::find(source->getDistributionName());
                 distribution->setDistType();
                 distribution->setDist();
-                if (distribution->emitting_m || source->getT0() > 0.0
-                    || distribution->getType() == DistributionType::EMITTEDFROMFILE) {
+                if ((distribution->emitting_m || source->getT0() > 0.0
+                     || distribution->getType() == DistributionType::EMITTEDFROMFILE)
+                    && !checkpoint.emissionComplete) {
                     throw OpalException(
                             "TrackRun::execute",
-                            "Checkpoint restart does not yet support time-dependent or delayed "
-                            "emission sources (beam '"
-                                    + beamNames[i] + "', distribution '"
-                                    + source->getDistributionName() + "').");
+                            "Checkpoint restart of the time-dependent or delayed emission source of beam '"
+                                    + beamNames[i] + "' (distribution '" + source->getDistributionName()
+                                    + "') needs a checkpoint written after all particles were emitted; '"
+                                    + opal_m->getRestartFileName() + "' "
+                                    + (checkpoint.emissionRecorded
+                                               ? "was written while emission was ongoing."
+                                               : "does not record the emission state (older OPALX)."));
                 }
+                emittingSources = emittingSources || distribution->emitting_m || source->getT0() > 0.0
+                                  || distribution->getType() == DistributionType::EMITTEDFROMFILE;
             }
             if (!globalProcessesLists[i].empty()) {
                 throw OpalException(
@@ -482,6 +493,10 @@ void TrackRun::execute() {
                         "such as DECAY (beam '"
                                 + beamNames[i] + "').");
             }
+        }
+        if (emittingSources) {
+            *gmsg << level1 << "* Emission was complete when '" << opal_m->getRestartFileName()
+                  << "' was written: the emission sources are not set up again." << endl;
         }
     }
 

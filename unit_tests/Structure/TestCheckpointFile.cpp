@@ -155,7 +155,7 @@ namespace {
         const std::string path = CheckpointFile::defaultPath("checkpoint_unit");
         OpalData::getInstance()->setMaxPhase("TEST_CAVITY", 0.375);
         const int phasesBeforeRead = OpalData::getInstance()->getNumberOfMaxPhases();
-        ASSERT_NO_THROW(CheckpointFile::write(path, *source, 2, 7));
+        ASSERT_NO_THROW(CheckpointFile::write(path, *source, 2, 7, true));
         if (ippl::Comm->rank() == 0) {
             EXPECT_TRUE(std::filesystem::exists(path));
             EXPECT_FALSE(std::filesystem::exists(path + ".tmp"));
@@ -168,6 +168,9 @@ namespace {
         EXPECT_EQ(inspected.numContainers, 2u);
         EXPECT_EQ(inspected.stepSizeSegment, 2u);
         EXPECT_EQ(inspected.stepsCompletedInSegment, 7u);
+        // A restart of an emitting input is accepted only from a checkpoint recording completed emission.
+        EXPECT_TRUE(inspected.emissionRecorded);
+        EXPECT_TRUE(inspected.emissionComplete);
 
         DataSink targetSink;
         auto target         = makeBunch(targetSink);
@@ -238,7 +241,10 @@ namespace {
         }
 
         const std::string path = "checkpoint_unit_attributes.h5";
-        ASSERT_NO_THROW(CheckpointFile::write(path, *source, 0, 5));
+        ASSERT_NO_THROW(CheckpointFile::write(path, *source, 0, 5, false));
+        const auto inspected = CheckpointFile::inspect(path);
+        EXPECT_TRUE(inspected.emissionRecorded);
+        EXPECT_FALSE(inspected.emissionComplete);  // written during emission
 
         DataSink targetSink;
         auto target = makeBunch(targetSink);

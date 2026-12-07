@@ -21,6 +21,7 @@
 
 #include "AbsBeamline/Multipole.h"
 #include "AbsBeamline/BeamlineVisitor.h"
+#include "AbsBeamline/HardEdgeTransit.h"
 #include "PartBunch/PartBunch.h"
 #include "Utilities/GeneralOpalException.h"
 
@@ -226,6 +227,7 @@ void Multipole::apply(const std::shared_ptr<ParticleContainer_t>& pc) {
     *gmsg << level3 << "Multipole::apply() called" << endl;
     // Get the views
     auto Rview          = pc->R.getView();
+    auto Pview          = pc->P.getView();
     auto Bview          = pc->B.getView();
     const size_t nLocal = pc->getLocalNum();
 
@@ -233,6 +235,7 @@ void Multipole::apply(const std::shared_ptr<ParticleContainer_t>& pc) {
     double elemLength               = getGeometry().getElementLength();
     const ApertureType apertureType = aperture_m.first;
     const double apertureX = aperture_m.second[0], apertureY = aperture_m.second[1];
+    const double dt = RefPartBunch_m ? Kokkos::fabs(RefPartBunch_m->getdT()) : 0.0;
 
     // Capture member variables by value for the kernel
     auto normalComponents = NormalComponents;
@@ -240,19 +243,35 @@ void Multipole::apply(const std::shared_ptr<ParticleContainer_t>& pc) {
     int maxNormal         = max_NormalComponent_m;
     int maxSkew           = max_SkewComponent_m;
 
-    // Kernel launch over all particles
+    // Kernel launch over all particles. With a time step, the field is the average over the step
+    // along the particle's straight path (HardEdgeTransit.h): the fraction of the step inside the
+    // hard-edge support times the field in the middle of the inside part, which is exact for
+    // fields linear in x, y. Midpoint sampling would give each particle an integer number of
+    // kicks, i.e. an integrated gradient that varies by up to v dt / L along the bunch.
     Kokkos::parallel_for(
             "Multipole::apply()", nLocal, KOKKOS_LAMBDA(const size_t i) {
-                // Match isInside(): entrance-inclusive, exit-exclusive support.
-                if (Rview(i)(2) >= 0 && Rview(i)(2) < elemLength
-                    && ApertureHelper::isInsideAperture(
-                            Rview(i)(0), Rview(i)(1), apertureType, apertureX, apertureY)) {
-                    Vector_t<double, 3> Bf(0.0);
-                    computeField(
-                            Rview(i), Bf, normalComponents, skewComponents, maxNormal, maxSkew);
+                Vector_t<double, 3> r = Rview(i);
+                double weight         = 1.0;
+                if (dt > 0.0) {
+                    const Vector_t<double, 3> p = Pview(i);
+                    const double toVelocity     = Physics::c / Kokkos::sqrt(1.0 + dot(p, p));
+                    const auto transit = hardEdgeTransit(r(2), toVelocity * p(2), dt, elemLength);
+                    if (transit.empty()) return;
                     for (unsigned d = 0; d < 3; ++d) {
-                        Bview(i)(d) += Bf(d);
+                        r(d) += toVelocity * p(d) * transit.centre();
                     }
+                    weight = transit.duration() / dt;
+                } else if (!(r(2) >= 0 && r(2) < elemLength)) {
+                    // Match isInside(): entrance-inclusive, exit-exclusive support.
+                    return;
+                }
+                if (!ApertureHelper::isInsideAperture(
+                            r(0), r(1), apertureType, apertureX, apertureY))
+                    return;
+                Vector_t<double, 3> Bf(0.0);
+                computeField(r, Bf, normalComponents, skewComponents, maxNormal, maxSkew);
+                for (unsigned d = 0; d < 3; ++d) {
+                    Bview(i)(d) += weight * Bf(d);
                 }
             });
 }

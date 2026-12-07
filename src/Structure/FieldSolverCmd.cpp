@@ -173,6 +173,18 @@ FieldSolverCmd::FieldSolverCmd()
             "nodes (2-point Gauss rule of the cell's rapidities), a quadrupole at each node "
             "[BH only]",
             {"TAYLOR", "GAUSS"}, "TAYLOR");
+    itsAttr[FIELDSOLVER::BHPERIODZ] = Attributes::makeReal(
+            "BHPERIODZ",
+            "Period in m along z (lab frame) of a train of identical bunches, e.g. beta c / f_RF; "
+            "the field sums the bunch and BHREPLICAS copies on each side, shifted by multiples of "
+            "the period (gamma times it in the rest frame). 0: one isolated bunch [BH only]",
+            0.0);
+    itsAttr[FIELDSOLVER::BHREPLICAS] = Attributes::makeReal(
+            "BHREPLICAS",
+            "With BHPERIODZ > 0: number of periodic copies summed on each side of the bunch, an "
+            "integer in [1, 64]; the omitted copies change the field by O(1 / BHREPLICAS^2) of the "
+            "nearest copy's [BH only]",
+            8.0);
 
     // \todo does not work   registerOwnership(AttributeHandler::STATEMENT);
 }
@@ -331,6 +343,12 @@ double FieldSolverCmd::getBHThetaV() const {
 std::string FieldSolverCmd::getBHVelocityMultipole() const {
     return Attributes::getString(itsAttr[FIELDSOLVER::BHVELOCITYMULTIPOLE]);
 }
+double FieldSolverCmd::getBHPeriodZ() const {
+    return Attributes::getReal(itsAttr[FIELDSOLVER::BHPERIODZ]);
+}
+double FieldSolverCmd::getBHReplicas() const {
+    return Attributes::getReal(itsAttr[FIELDSOLVER::BHREPLICAS]);
+}
 void FieldSolverCmd::setBHTheta(const double theta) {
     Attributes::setReal(itsAttr[FIELDSOLVER::BHTHETA], theta);
 }
@@ -366,6 +384,12 @@ void FieldSolverCmd::setBHThetaV(const double thetaV) {
 }
 void FieldSolverCmd::setBHVelocityMultipole(const std::string& multipole) {
     Attributes::setPredefinedString(itsAttr[FIELDSOLVER::BHVELOCITYMULTIPOLE], multipole);
+}
+void FieldSolverCmd::setBHPeriodZ(const double period) {
+    Attributes::setReal(itsAttr[FIELDSOLVER::BHPERIODZ], period);
+}
+void FieldSolverCmd::setBHReplicas(const double replicas) {
+    Attributes::setReal(itsAttr[FIELDSOLVER::BHREPLICAS], replicas);
 }
 
 FieldSolverCmdType FieldSolverCmd::getFieldSolverCmdType() const {
@@ -420,7 +444,9 @@ Inform& FieldSolverCmd::printInfo(Inform& os) const {
            << "* BHPRECISION  " << getBHPrecision() << '\n'
            << "* BHRELATIVISTIC " << getBHRelativistic() << '\n'
            << "* BHTHETAV     " << getBHThetaV() << '\n'
-           << "* BHVELOCITYMULTIPOLE " << getBHVelocityMultipole() << endl;
+           << "* BHVELOCITYMULTIPOLE " << getBHVelocityMultipole() << '\n'
+           << "* BHPERIODZ    " << getBHPeriodZ() << " [m]" << '\n'
+           << "* BHREPLICAS   " << getBHReplicas() << endl;
     }
 
     if (getType() == "P3M") {

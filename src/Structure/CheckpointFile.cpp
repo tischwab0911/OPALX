@@ -143,10 +143,20 @@ namespace {
                             + " container records, found " + std::to_string(H5GetNumSteps(file)));
         }
 
-        return CheckpointFile::Metadata{
+        CheckpointFile::Metadata metadata{
                 static_cast<long long>(step),      static_cast<double>(time),
                 static_cast<double>(dt),           static_cast<std::size_t>(count),
                 static_cast<std::size_t>(segment), static_cast<unsigned long long>(segmentSteps)};
+        // Optional: files written before the emission state was recorded count as "not recorded".
+        if (H5HasFileAttrib(file, "EmissionComplete") > 0) {
+            h5_int64_t complete = 0;
+            requireSuccess(
+                    H5ReadFileAttribInt64(file, "EmissionComplete", &complete),
+                    "reading emission state");
+            metadata.emissionRecorded = true;
+            metadata.emissionComplete = complete != 0;
+        }
+        return metadata;
     }
 
     std::string readStringFileAttribute(h5_file_t file, const std::string& name) {
@@ -271,7 +281,7 @@ std::string CheckpointFile::defaultPath(const std::string& inputBasename) {
 
 void CheckpointFile::write(
         const std::string& fileName, PartBunch_t& bunch, std::size_t stepSizeSegment,
-        unsigned long long stepsCompletedInSegment) {
+        unsigned long long stepsCompletedInSegment, bool emissionComplete) {
     namespace fs                    = std::filesystem;
     const std::string temporaryName = fileName + ".tmp";
 
@@ -307,6 +317,10 @@ void CheckpointFile::write(
         requireSuccess(
                 H5WriteFileAttribInt64(file, "StepsCompletedInSegment", &segmentSteps, 1),
                 "writing completed steps in segment");
+        h5_int64_t complete = emissionComplete ? 1 : 0;
+        requireSuccess(
+                H5WriteFileAttribInt64(file, "EmissionComplete", &complete, 1),
+                "writing emission state");
 
         h5_int64_t phaseCount = OpalData::getInstance()->getNumberOfMaxPhases();
         requireSuccess(

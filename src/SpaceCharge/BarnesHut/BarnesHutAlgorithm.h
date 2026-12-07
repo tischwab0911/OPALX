@@ -76,6 +76,14 @@ namespace opalx::spacecharge {
             /// Second traversals (or direct sums) for the field of the image charges alone.
             std::size_t imagePasses = 0;
             std::size_t farImageSolves = 0;  ///< Solves with the images as one quadrupole.
+            /// Solves (tree or direct sum) of a bunch train: z folded into one period, BHREPLICAS
+            /// copies on each side (BHPERIODZ).
+            std::size_t periodicSolves = 0;
+            /// Of boxRebuilds: the rest-frame period (gamma BHPERIODZ) changed by more than 1e-6.
+            std::size_t periodRebuilds = 0;
+            /// Solves repeated on a freshly built domain because cstone found the halo send and
+            /// receive counts of the ranks inconsistent (also counted in containerBuilds).
+            std::size_t haloRecoveries = 0;
             /// Solves (tree or direct sum) with per-particle source velocities (PARTICLE).
             std::size_t particleSolves = 0;
             /// Of particleSolves: tree solves with two-node Gauss multipoles (BHVELOCITYMULTIPOLE=GAUSS).

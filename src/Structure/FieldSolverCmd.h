@@ -77,6 +77,8 @@ namespace FIELDSOLVER {
         BHRELATIVISTIC,         // AUTO, FRAME or PARTICLE source velocities [BH only]
         BHTHETAV,               // Rapidity acceptance of tree cells, PARTICLE only [BH only]
         BHVELOCITYMULTIPOLE,    // TAYLOR or GAUSS far field of tree cells, PARTICLE only [BH only]
+        BHPERIODZ,              // Lab-frame period along z of a bunch train, 0 = open [BH only]
+        BHREPLICAS,             // Periodic copies summed on each side along z [BH only]
         SIZE
     };
 }
@@ -159,6 +161,8 @@ public:
     std::string getBHRelativistic() const;
     double getBHThetaV() const;
     std::string getBHVelocityMultipole() const;
+    double getBHPeriodZ() const;
+    double getBHReplicas() const;
     void setPipeMode(const std::string& pipeMode);
     void setBeamRadius(double beamRadius);
     void setClosedRing(bool closedRing);
@@ -178,6 +182,8 @@ public:
     void setBHRelativistic(const std::string& mode);
     void setBHThetaV(double thetaV);
     void setBHVelocityMultipole(const std::string& multipole);
+    void setBHPeriodZ(double period);
+    void setBHReplicas(double replicas);
 
 private:
     // Not implemented.

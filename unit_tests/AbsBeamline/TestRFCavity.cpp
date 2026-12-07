@@ -71,8 +71,10 @@
 #include "BeamlineCore/RFCavityRep.h"
 #include "Fields/Fieldmap.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
+#include <vector>
 
 class FakeFieldmap : public Fieldmap {
 public:
@@ -567,6 +569,10 @@ TEST_F(IdealRFCavityTest, DeviceHostReferenceBoundariesAndMidpoint) {
     cavity.apply(pc);
     const auto fields   = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), pc->E.getView());
     const auto magnetic = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), pc->B.getView());
+    // The bunch kernel applies the field averaged over the step (HardEdgeTransit.h). These
+    // particles are at rest, so it is the midpoint value times sinc(omega dt / 2), omega dt / 2 =
+    // 0.2 pi; the host point evaluation and the reference particle keep the midpoint value.
+    const double stepAverage = std::sin(0.2 * Physics::pi) / (0.2 * Physics::pi);
     for (size_t i = 0; i < positions.size(); ++i) {
         Vector_t<double, 3> e{1., 2., 3.}, refE(e), b{4., 5., 6.}, refB(b);
         cavity.apply(positions[i], {}, 2.e-9, e, b);
@@ -575,8 +581,11 @@ TEST_F(IdealRFCavityTest, DeviceHostReferenceBoundariesAndMidpoint) {
         const bool inside = i == 1 || i == 2 || i == 6;
         EXPECT_EQ(cavity.isInside(positions[i]), inside);
         EXPECT_NEAR(e[2], 3. + (inside ? 5.e6 * std::cos(0.4 * Physics::pi) : 0.), 1.e-8);
+        EXPECT_NEAR(
+                fields(i)[2], 3. + (inside ? 5.e6 * std::cos(0.4 * Physics::pi) * stepAverage : 0.),
+                1.e-8);
         for (unsigned d = 0; d < 3; ++d) {
-            EXPECT_DOUBLE_EQ(fields(i)[d], e[d]);
+            if (d != 2) EXPECT_DOUBLE_EQ(fields(i)[d], e[d]);
             EXPECT_DOUBLE_EQ(refE[d], e[d]);
             EXPECT_DOUBLE_EQ(magnetic(i)[d], b[d]);
             EXPECT_DOUBLE_EQ(refB[d], b[d]);
@@ -746,9 +755,98 @@ TEST_F(IdealRFCavityTest, FieldAmplitudeIndependentOfLength) {
         cavity.apply(pc);
         const auto fields =
                 Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), pc->E.getView());
-        // VOLT=5 MV/m sets the field directly; length only sets spatial support.
+        // VOLT=5 MV/m sets the field directly; length only sets spatial support. The bunch kernel
+        // averages over the step (particle at rest: sinc(omega dt / 2), omega dt / 2 = 0.2 pi).
         EXPECT_DOUBLE_EQ(hostE[2], 5.e6);
         EXPECT_DOUBLE_EQ(refE[2], 5.e6);
-        EXPECT_DOUBLE_EQ(fields(0)[2], 5.e6);
+        EXPECT_NEAR(fields(0)[2], 5.e6 * std::sin(0.2 * Physics::pi) / (0.2 * Physics::pi), 1.e-8);
     }
+}
+
+// A bunch crossing the gap with a coarse time step: each particle must gain the transit integral of
+// Ez along its path, whatever the step length and wherever its step midpoints fall. Sampling the
+// hard-edge field at the midpoints (the host point evaluation below) instead gives each particle a
+// whole number of kicks, so the gain depends on the particle's position relative to the time grid.
+TEST_F(IdealRFCavityTest, StepAveragedGainIsTheTransitIntegralForAnyTimeGrid) {
+    const double length = 0.2, amplitude = 5.e6, omega = Physics::two_pi * 100.e6, phase = 0.3;
+    cavity.setPhasem(phase);
+    const Vector_t<double, 3> p{0.02, -0.01, 1.0};  // beta gamma
+    const double toVelocity     = Physics::c / std::sqrt(1. + dot(p, p));
+    const Vector_t<double, 3> v = toVelocity * p;
+    constexpr size_t count      = 16;
+    const auto bunch            = makeBunch(count);
+    const auto pc               = bunch->getParticleContainer();
+    cavity.initialise(bunch.get());
+    cavity.goOnline(0.);
+    for (double stepsPerGap : {2.7, 1.0, 0.38}) {
+        const double dt = length / (v[2] * stepsPerGap);
+        // Starts spread over one step length, so the midpoints fall at all phases of the time
+        // grid relative to the gap edges.
+        std::vector<Vector_t<double, 3>> start(count);
+        for (size_t k = 0; k < count; ++k)
+            start[k] = Vector_t<double, 3>{0.01, 0.005, -0.05 - v[2] * dt * k / count};
+        std::vector<double> gain(count, 0.), sampled(count, 0.);
+        const double tEnd = (length - start[count - 1][2]) / v[2] + 2. * dt;
+        auto r            = Kokkos::create_mirror_view(pc->R.getView());
+        for (int n = 0; n * dt < tEnd; ++n) {
+            const double tMid = (n + 0.5) * dt;
+            for (size_t k = 0; k < count; ++k)
+                r(k) = start[k] + tMid * v;
+            Kokkos::deep_copy(pc->R.getView(), r);
+            Kokkos::deep_copy(pc->P.getView(), p);
+            Kokkos::deep_copy(pc->E.getView(), Vector_t<double, 3>(0));
+            bunch->setT(n * dt);
+            bunch->setdT(dt);
+            cavity.apply(pc);
+            const auto e = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), pc->E.getView());
+            for (size_t k = 0; k < count; ++k) {
+                gain[k] += e(k)[2] * v[2] * dt;  // energy gain per unit charge [V]
+                Vector_t<double, 3> point(0), b(0);
+                cavity.apply(r(k), p, tMid, point, b);
+                sampled[k] += point[2] * v[2] * dt;
+            }
+        }
+        double low = 1e300, high = -1e300;
+        for (size_t k = 0; k < count; ++k) {
+            const double tIn = -start[k][2] / v[2], tOut = (length - start[k][2]) / v[2];
+            const double exact = amplitude * v[2] / omega
+                                 * (std::sin(omega * tOut + phase) - std::sin(omega * tIn + phase));
+            EXPECT_NEAR(gain[k], exact, 1e-9 * amplitude * length)
+                    << "steps per gap " << stepsPerGap << ", particle " << k;
+            low  = std::min(low, sampled[k] - exact);
+            high = std::max(high, sampled[k] - exact);
+        }
+        EXPECT_GT(high - low, 0.05 * amplitude * v[2] * dt) << "steps per gap " << stepsPerGap;
+    }
+}
+
+// IDEAL gaps do not constrain the time step: the bunch kernel integrates them exactly and the on-axis tracking of
+// the autophaser sub-steps the gap. A step 5x longer than the 0.2 m gap (one or no kick when sampled) must give
+// the gain of a fine step; field-map cavities keep the default requirement of 10 steps.
+TEST_F(IdealRFCavityTest, AutophaseTrackingAndStepCheckDoNotDependOnTheTimeStep) {
+    EXPECT_EQ(cavity.getRequiredNumberOfTimeSteps(), 0);
+    RFCavityRep standing("standing");
+    EXPECT_EQ(standing.getRequiredNumberOfTimeSteps(), 10);
+
+    const auto bunch = makeBunch(1);
+    cavity.initialise(bunch.get());
+    const auto ref       = bunch->getParticleContainer()->getReference();
+    const double mass    = ref->getM() * Units::eV2MeV;
+    const double kinetic = 10.;
+    const double p0      = std::sqrt(kinetic * (kinetic + 2. * mass)) / mass;
+    const auto gain      = [&](double phase, double dt) {
+        cavity.setPhasem(phase);
+        const auto result = cavity.trackOnAxisParticle(p0, 0., dt, ref->getQ(), mass);
+        return (std::sqrt(1. + result.first * result.first) - 1.) * mass - kinetic;
+    };
+    // The fixture's reference is a proton: at 10 MeV (beta 0.15) the transit takes ~0.46 RF periods, so the gain
+    // depends strongly on the phase (and is small near phase 0). Compare on the scale of E0 L = 1 MeV.
+    const double scale = cavity.getAmplitudem() * cavity.getGeometry().getElementLength();
+    double largest     = 0.;
+    for (double phase : {0.0, 0.37, -1.1, 1.9, -2.6}) {
+        const double fine = gain(phase, 1.e-13), coarse = gain(phase, 1.e-9);
+        largest           = std::max(largest, std::abs(fine));
+        EXPECT_NEAR(coarse, fine, 2.e-3 * scale) << "phase " << phase;
+    }
+    EXPECT_GT(largest, 0.3 * scale);
 }

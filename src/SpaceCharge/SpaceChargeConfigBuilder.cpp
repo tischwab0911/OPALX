@@ -339,6 +339,12 @@ namespace opalx::spacecharge {
             // ZEROFACE_R0Z and SHIFTED_GREENS_FUNCTION describe the same grounded plane; Barnes-Hut
             // models both with image charges.
             values.dirichletPlane = buildDirichletPlaneConfig(emissionSources);
+            values.periodZ        = fieldSolver.getBHPeriodZ();
+            const double replicas = fieldSolver.getBHReplicas();
+            if (!(replicas >= 1.0 && replicas <= 64.0) || replicas != std::floor(replicas)) {
+                throw OpalException(where, "BHREPLICAS must be an integer in [1, 64].");
+            }
+            values.replicas = static_cast<int>(replicas);
             return values;
         }
 

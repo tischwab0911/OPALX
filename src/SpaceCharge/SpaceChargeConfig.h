@@ -189,6 +189,12 @@ namespace opalx::spacecharge {
         bool velocityMoments = true;
         /// Grounded plane modelled by image charges (ZEROFACE_R0Z / SHIFTED_GREENS_FUNCTION).
         DirichletPlaneConfig dirichletPlane;
+        /// BHPERIODZ: lab-frame period along z of a train of identical bunches; 0 = one isolated
+        /// bunch. The tree box is periodic in z (period gamma periodZ in the rest frame) and the
+        /// field sums the copies -replicas..replicas (no Ewald term: the fields of copies +k and
+        /// -k cancel to O(1/k^3)).
+        double periodZ = 0.0;
+        int replicas   = 8;  ///< BHREPLICAS: periodic copies summed on each side.
         std::size_t bucketSize      = 0;   ///< cstone global-tree bucket size; 0 = automatic.
         std::size_t bucketSizeFocus = 64;  ///< cstone focus-tree bucket size.
         /// Testing only (not an input attribute): rebuild the Barnes-Hut particle set with

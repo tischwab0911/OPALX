@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -310,6 +311,45 @@ namespace opalx::spacecharge {
             const Fields image = images.empty() ? Fields(particles.size(), {0.0, 0.0, 0.0})
                                                 : softenedField(stretched, images, charge, softening);
             return boostReference(particles, all, image);
+        }
+
+        /**
+         * @brief Reference of a bunch train (BHPERIODZ): z stretched by the mean gamma (1 without
+         * @p restFrame) about the centre of the z extent and folded into one rest-frame period
+         * about that centre, as the solver folds it; the softened field of the folded bunch and
+         * its @p replicas copies on each side at the folded particles, boosted to the lab frame.
+         */
+        RestFrameReference bunchTrainDirectSum(
+                const std::vector<Record>& particles, double charge, double softening,
+                double period, int replicas, bool restFrame) {
+            double v[3];
+            const double gamma = restFrame ? meanRestFrame(particles, v) : 1.0;
+            double zmin = std::numeric_limits<double>::max(), zmax = -zmin;
+            for (const Record& r : particles) {
+                zmin = std::min(zmin, r.r[2]);
+                zmax = std::max(zmax, r.r[2]);
+            }
+            const double centre = 0.5 * (zmin + zmax);
+            const double length = gamma * period;
+            const double origin = centre - 0.5 * length;
+            std::vector<Record> folded = particles;
+            for (Record& r : folded) {
+                const double z = centre + gamma * (r.r[2] - centre);
+                r.r[2]         = z - length * std::floor((z - origin) / length);
+            }
+            std::vector<Record> sources;
+            for (int k = -replicas; k <= replicas; ++k) {
+                for (Record r : folded) {
+                    r.r[2] += k * length;
+                    sources.push_back(r);
+                }
+            }
+            const Fields all  = softenedField(folded, sources, charge, softening);
+            const Fields none(particles.size(), {0.0, 0.0, 0.0});
+            if (!restFrame) {
+                return {all, none, 1.0};
+            }
+            return boostReference(particles, all, none);
         }
 
         /**
@@ -754,6 +794,28 @@ namespace opalx::spacecharge {
             const auto domain = makeCartesianDomainConfig(SpaceChargeConfig(config()));
             EXPECT_EQ(domain.layoutType, ParticleLayoutType::Spatial);
             EXPECT_FALSE(domain.periodicParticleBoundary);
+
+            // BHPERIODZ: finite and >= 0, BHREPLICAS in [1, 64], no grounded plane, no
+            // per-particle velocities.
+            auto train    = restFrameConfig();
+            train.periodZ = 0.05;
+            EXPECT_NO_THROW(validateSpaceChargeConfig(SpaceChargeConfig(train)));
+            for (double period : {-1.0e-3, std::nan("")}) {
+                auto values    = train;
+                values.periodZ = period;
+                EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(values)), OpalException);
+            }
+            for (int replicas : {0, 65}) {
+                auto values     = train;
+                values.replicas = replicas;
+                EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(values)), OpalException);
+            }
+            auto withPlane                 = train;
+            withPlane.dirichletPlane.kind  = DirichletPlaneType::ImageCharge;
+            EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(withPlane)), OpalException);
+            auto perParticle       = train;
+            perParticle.kinematics = BarnesHutKinematics::Particle;
+            EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(perParticle)), OpalException);
         }
 
         TEST_F(BarnesHutAlgorithmTest, DirectSumTiny) {
@@ -2559,6 +2621,112 @@ namespace opalx::spacecharge {
                     }
                 }
             }
+        }
+
+        TEST_F(BarnesHutAlgorithmTest, BunchTrainMatchesExplicitCopies) {
+            // BHPERIODZ: a bunch longer than the period (sigma_z 3 mm, period 8 mm: particles fold
+            // by up to two periods) with BHREPLICAS = 4 copies on each side, against the softened
+            // direct sum over the 9 explicit copies of the folded bunch. Electrostatic and rest
+            // frame (gamma ~ 2), direct-sum path (small bunch, BHDIRECT) and tree path; positions
+            // come back unfolded.
+            constexpr double period  = 8.0e-3;
+            constexpr int replicas   = 4;
+            constexpr double h       = 2.0e-5;
+            for (bool restFrame : {false, true}) {
+                for (std::size_t count : {48u, 3000u}) {
+                    for (bool forcedDirect : {false, true}) {
+                        if (count == 48u && forcedDirect) {
+                            continue;
+                        }
+                        SCOPED_TRACE(restFrame);
+                        SCOPED_TRACE(count);
+                        SCOPED_TRACE(forcedDirect);
+                        BunchSpec spec;
+                        spec.globalCount          = count;
+                        spec.variableDt           = true;
+                        spec.longitudinalMomentum = restFrame ? std::sqrt(3.0) : 0.0;
+                        spec.momentumSpread       = restFrame ? 0.02 : 0.0;
+                        auto values      = restFrame ? restFrameConfig(h) : config(h);
+                        values.periodZ   = period;
+                        values.replicas  = replicas;
+                        values.directSum = forcedDirect;
+                        Run run(values, spec);
+                        const auto before = gatherAll(run.particles);
+                        EXPECT_EQ(run.solve().backendSolves, 1u);
+                        const auto after = gatherAll(run.particles);
+                        expectConservedUpToStretch(before, after);
+                        const auto reference = bunchTrainDirectSum(
+                                before, kCharge, h, period, replicas, restFrame);
+                        const auto alone =
+                                bunchTrainDirectSum(before, kCharge, h, period, 0, restFrame);
+                        const Fields e = fieldsOf(after, &Record::e), b = fieldsOf(after, &Record::b);
+                        const double errorE = rmsRelativeDifference(e, reference.e);
+                        const double errorB = restFrame ? rmsRelativeDifference(b, reference.b) : 0.0;
+                        // Share of the copies in the reference field.
+                        const double copies = rmsRelativeDifference(alone.e, reference.e);
+                        const bool direct =
+                                forcedDirect || count < 64 * static_cast<std::size_t>(ippl::Comm->size());
+                        if (ippl::Comm->rank() == 0) {
+                            std::printf("[BH] bunch train %s N=%zu %s: rms relative error E=%.3e "
+                                        "B=%.3e (copies' share E=%.3e)\n",
+                                        restFrame ? "rest frame" : "electrostatic", count,
+                                        direct ? "direct" : "tree", errorE, errorB, copies);
+                        }
+                        const auto& stats = run.algorithm->statistics();
+                        EXPECT_EQ(stats.periodicSolves, 1u);
+                        EXPECT_GT(copies, 0.05);
+                        EXPECT_LT(errorE, direct ? 1.0e-10 : 5.0e-4);
+                        EXPECT_LT(errorB, direct ? 1.0e-10 : 5.0e-4);
+                        if (!direct) {
+                            EXPECT_EQ(stats.periodRebuilds, 0u);
+                        }
+                    }
+                }
+            }
+        }
+
+        TEST_F(BarnesHutAlgorithmTest, BunchTrainFollowsADriftAcrossThePeriod) {
+            // The periodic box follows the bunch. Between solves every particle moves 0.37 periods
+            // along z, so the box moves and the fold of many particles changes; every solve
+            // matches the explicit copies and the positions come back unfolded. The period is
+            // constant: no period rebuilds.
+            constexpr double period = 8.0e-3;
+            constexpr int replicas  = 4;
+            constexpr double h      = 2.0e-5;
+            BunchSpec spec;
+            spec.globalCount          = 3000;
+            spec.longitudinalMomentum = std::sqrt(3.0);
+            auto values               = restFrameConfig(h);
+            values.periodZ            = period;
+            values.replicas           = replicas;
+            Run run(values, spec);
+            double worst = 0.0;
+            for (int solve = 0; solve < 5; ++solve) {
+                SCOPED_TRACE(solve);
+                if (solve > 0) {
+                    transformPositions(run.particles, [](Vector& r) { r[2] += 0.37 * period; });
+                }
+                const auto before = gatherAll(run.particles);
+                EXPECT_EQ(run.solve().backendSolves, 1u);
+                const auto after = gatherAll(run.particles);
+                expectConservedUpToStretch(before, after);
+                const auto reference =
+                        bunchTrainDirectSum(before, kCharge, h, period, replicas, true);
+                const double error = std::max(
+                        rmsRelativeDifference(fieldsOf(after, &Record::e), reference.e),
+                        rmsRelativeDifference(fieldsOf(after, &Record::b), reference.b));
+                worst = std::max(worst, error);
+                EXPECT_LT(error, 5.0e-4);
+            }
+            const auto& stats = run.algorithm->statistics();
+            if (ippl::Comm->rank() == 0) {
+                std::printf("[BH] bunch train drifting 0.37 periods per solve: worst rms relative "
+                            "error %.3e, %zu box moves, %zu domain builds\n",
+                            worst, stats.boxMoves, stats.containerBuilds);
+            }
+            EXPECT_EQ(stats.periodicSolves, 5u);
+            EXPECT_EQ(stats.periodRebuilds, 0u);
+            EXPECT_GE(stats.boxMoves, 4u);
         }
 
         TEST_F(BarnesHutAlgorithmTest, DISABLED_SolveTimeVsSoftening) {

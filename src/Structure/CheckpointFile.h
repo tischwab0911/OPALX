@@ -21,6 +21,11 @@ public:
         std::size_t numContainers   = 0;
         std::size_t stepSizeSegment = 0;  ///< Segment containing the next integration step.
         unsigned long long stepsCompletedInSegment = 0;
+        /// The file records the emission state (attribute EmissionComplete; older files do not).
+        bool emissionRecorded = false;
+        /// Every emission source had emitted all its particles when the checkpoint was written, so a restart
+        /// that does not set up the sources again continues exactly. False when not recorded.
+        bool emissionComplete = false;
     };
 
     /// Return the default checkpoint path for an OPAL input basename.
@@ -32,7 +37,7 @@ public:
      */
     static void write(
             const std::string& fileName, PartBunch_t& bunch, std::size_t stepSizeSegment,
-            unsigned long long stepsCompletedInSegment);
+            unsigned long long stepsCompletedInSegment, bool emissionComplete);
 
     /// Read metadata without changing a bunch.
     static Metadata inspect(const std::string& fileName);

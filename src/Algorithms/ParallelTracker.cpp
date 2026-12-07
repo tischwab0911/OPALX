@@ -54,6 +54,7 @@
 
 #include "Processes/GlobalProcesses/GlobalProcess.h"
 
+#include "SpaceCharge/SpaceChargeSolveFailure.h"
 #include "SpaceCharge/SpaceChargeSolver.h"
 
 #include "Structure/BoundaryGeometry.h"
@@ -709,7 +710,12 @@ void ParallelTracker::execute() {
                     resetFields();
                     m << level4 << "E and B fields reset before the first half drift at step "
                       << step << "." << endl;
-                    computeSpaceChargeFields();
+                    try {
+                        computeSpaceChargeFields();
+                    } catch (const opalx::spacecharge::SpaceChargeSolveFailure&) {
+                        writeEmergencyCheckpoint(false, segmentIndex, stepsCompletedInSegment);
+                        throw;
+                    }
                     m << level4 << "Pre-step space charge field computation done at step " << step
                       << "." << endl;
                 }
@@ -723,7 +729,13 @@ void ParallelTracker::execute() {
                 if (spaceChargeFieldUpdate_m == SpaceChargeFieldUpdate::MIDPOINT) {
                     resetFields();
                     m << level4 << "E and B fields reset at step " << step << "." << endl;
-                    computeSpaceChargeFields();
+                    try {
+                        computeSpaceChargeFields();
+                    } catch (const opalx::spacecharge::SpaceChargeSolveFailure&) {
+                        // Undo the first half drift: the checkpoint is the start of this step.
+                        writeEmergencyCheckpoint(true, segmentIndex, stepsCompletedInSegment);
+                        throw;
+                    }
                     m << level4 << "Midpoint space charge field computation done at step " << step
                       << "." << endl;
                 }
@@ -923,7 +935,8 @@ void ParallelTracker::execute() {
                         segmentComplete ? 0 : stepsCompletedInSegment;
                 const std::string checkpointPath =
                         CheckpointFile::defaultPath(OpalData::getInstance()->getInputBasename());
-                CheckpointFile::write(checkpointPath, *itsBunch_m, nextSegment, nextSegmentSteps);
+                CheckpointFile::write(
+                        checkpointPath, *itsBunch_m, nextSegment, nextSegmentSteps, allEmissionComplete());
                 m << level2 << "Wrote checkpoint '" << checkpointPath << "' after global step "
                   << itsBunch_m->getGlobalTrackStep() << "." << endl;
             }
@@ -1132,6 +1145,46 @@ void ParallelTracker::timeIntegration1(BorisPusher& pusher) {
 }
 
 /**
+ * @copybrief ParallelTracker::writeEmergencyCheckpoint
+ *
+ * Called when the space-charge solve of the current step failed on every rank together without
+ * changing the particles (SpaceChargeSolveFailure). The step has done at most its first half drift
+ * (@p undoHalfDrift), x_{n+1/2} = x_n + dt/2 v_n, which is reverted here, so the file is the state at
+ * the start of the step, in the format and position bookkeeping of the regular checkpoints (time, step
+ * counter and segment are not advanced before the space-charge solve). It goes to
+ * <input>_emergency.h5, which never replaces the regular checkpoint.
+ */
+void ParallelTracker::writeEmergencyCheckpoint(
+        bool undoHalfDrift, std::size_t segmentIndex, unsigned long long stepsCompletedInSegment) {
+    Inform m("ParallelTracker::writeEmergencyCheckpoint");
+    if (undoHalfDrift) {
+        const size_t n = itsBunch_m->getNumParticleContainers();
+        for (size_t i = 0; i < n; ++i) {
+            auto pc = itsBunch_m->getParticleContainer(i);
+            if (!pc || !itsBunch_m->isPcActive(i)) {
+                continue;
+            }
+            // Inverse of pushParticles (BorisPusher::push in unitless positions R / (c dt)).
+            pc->switchToUnitlessPositions();
+            auto R = pc->R.getView();
+            auto P = pc->P.getView();
+            Kokkos::parallel_for(
+                    "reverseHalfDrift", pc->getLocalNum(), KOKKOS_LAMBDA(const size_t k) {
+                        R(k) -= 0.5 * P(k) / Kokkos::sqrt(1.0 + dot(P(k)));
+                    });
+            pc->switchOffUnitlessPositions();
+            Kokkos::fence();
+            pc->markMomentsDirty();
+        }
+    }
+    const std::string path = OpalData::getInstance()->getInputBasename() + "_emergency.h5";
+    CheckpointFile::write(path, *itsBunch_m, segmentIndex, stepsCompletedInSegment, allEmissionComplete());
+    m << level1 << "Wrote emergency checkpoint '" << path << "' at the start of global step "
+      << itsBunch_m->getGlobalTrackStep()
+      << " after a failed space-charge solve; resume with --restart " << path << endl;
+}
+
+/**
  * @copybrief ParallelTracker::timeIntegration2
  */
 void ParallelTracker::timeIntegration2(BorisPusher& pusher) {
@@ -1243,6 +1296,15 @@ opalx::spacecharge::CoordinateFrameTransforms ParallelTracker::makeSpaceChargeFr
     const CoordinateSystemTrafo solveToTracker(
             Vector_t<double, 3>(0, 0, originZ), alignment.conjugate());
     return {solveToTracker.inverted(), solveToTracker};
+}
+
+bool ParallelTracker::allEmissionComplete() const {
+    bool complete = true;
+    for (const auto& samplers : emittingSamplers_m)
+        for (const auto& sampler : samplers)
+            if (sampler && !sampler->isEmissionDone(itsBunch_m->getT())) complete = false;
+    ippl::Comm->allreduce(complete, 1, std::logical_and<bool>());
+    return complete;
 }
 
 ParallelTracker::SpaceChargeEmissionProgress ParallelTracker::spaceChargeEmissionProgress() const {
@@ -1470,8 +1532,12 @@ void ParallelTracker::forEachElementInBunchFrame(
             }
         } else
             try {
+                // Hard-edge elements average their field over each particle's step
+                // (HardEdgeTransit.h), so a support the bunch reaches within half a step of its
+                // midpoint positions must be included: the bunch range grows by c |dt| / 2 per side.
                 const double centre = pc->get_sPos() + 0.5 * (rmax(2) + rmin(2));
-                elements            = oths[ci]->query(centre, rmax(2) - rmin(2));
+                const double reach  = 0.5 * Physics::c * std::abs(itsBunch_m->getdT());
+                elements            = oths[ci]->query(centre, rmax(2) - rmin(2) + reach);
             } catch (IndexMap::OutOfBounds& e) {
                 globalEOL_m = true;
                 continue;

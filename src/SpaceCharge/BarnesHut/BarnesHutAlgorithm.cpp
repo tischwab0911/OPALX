@@ -9,6 +9,7 @@
 
 #include "PartBunch/BunchStateHandler.h"
 #include "SpaceCharge/RestFrame.h"
+#include "SpaceCharge/SpaceChargeSolveFailure.h"
 #include "SpaceCharge/SpaceChargeFrames.h"
 #include "Utilities/OpalException.h"
 
@@ -56,6 +57,8 @@ namespace opalx::spacecharge {
         /// second field channel (Cx, Cy) is an output.
         using RelConserved = ippl::nbody::fields::RelConserved;
         using RelDependent = ippl::nbody::fields::RelDependent;
+        /// Bunch train (BHPERIODZ): the shift that folded z into the periodic box travels too.
+        using FoldConserved = ippl::nbody::fields::FoldConserved;
         /// SFC key type of every precision policy's container.
         using BHKeyType =
                 ippl::nbody::NBodyParticleContainer<ippl::nbody::DoublePrecision, 3>::KeyType;
@@ -90,6 +93,57 @@ namespace opalx::spacecharge {
                 return factor == 1.0 ? z : reference + (z - reference) / factor;
             }
         };
+
+        /**
+         * @brief Tree-frame z of a bunch train folded into one period [origin, origin + period):
+         * z_tree = z - shift(z) with shift a multiple of the period. The shift travels with the
+         * particle (zFold), so z = z_tree + shift is restored after the redistribution. A period
+         * of 0 (an isolated bunch) folds nothing.
+         */
+        struct ZFold {
+            double origin = 0.0;
+            double period = 0.0;
+
+            KOKKOS_INLINE_FUNCTION bool active() const { return period > 0.0; }
+            KOKKOS_INLINE_FUNCTION double shift(double z) const {
+                if (!(period > 0.0)) {
+                    return 0.0;
+                }
+                double s = period * Kokkos::floor((z - origin) / period);
+                // Rounding can leave z - s one period off [origin, origin + period).
+                if (z - s >= origin + period) {
+                    s += period;
+                } else if (z - s < origin) {
+                    s -= period;
+                }
+                return s;
+            }
+        };
+
+        /// Relative change of the rest-frame period (gamma BHPERIODZ) that rebuilds the domain:
+        /// the copy k sits k times the mismatch off, 8e-6 periods for 8 copies.
+        constexpr double kPeriodTolerance = 1.0e-6;
+
+        /**
+         * @brief Test hook OPALX_BH_INJECT_HALO_MISMATCH="<step>[:<times>]": the first <times> (default 1)
+         * syncs of the solve at global step <step> report a halo count mismatch as cstone does (after the
+         * sync, on every rank). times = 1 exercises the recovery on a fresh domain, times = 2 the
+         * collective failure and the tracker's emergency checkpoint.
+         */
+        struct HaloMismatchInjection {
+            long long step = -1;
+            int times      = 0;
+        };
+
+        HaloMismatchInjection haloMismatchInjection() {
+            HaloMismatchInjection injection;
+            if (const char* value = std::getenv("OPALX_BH_INJECT_HALO_MISMATCH")) {
+                char* end       = nullptr;
+                injection.step  = std::strtoll(value, &end, 10);
+                injection.times = (end != nullptr && *end == ':') ? std::atoi(end + 1) : 1;
+            }
+            return injection;
+        }
 
         /// Wait for raw CUDA (cstone/ryoanji, default stream) and Kokkos work alike.
         void synchronizeDevice() {
@@ -145,7 +199,7 @@ namespace opalx::spacecharge {
          * bunch, are widened about their centre: the keys cannot resolve them anyway, and every
          * axis must keep at least one key bit.
          */
-        cstone::Box<double> fittedBox(const std::array<double, 6>& limits) {
+        cstone::Box<double> fittedBox(const std::array<double, 6>& limits, bool periodicZ = false) {
             constexpr unsigned maxLevel = cstone::maxTreeLevel<BHKeyType>{};
             const double longest =
                     std::max({limits[1] - limits[0], limits[3] - limits[2], limits[5] - limits[4]});
@@ -161,19 +215,27 @@ namespace opalx::spacecharge {
             using cstone::BoundaryType;
             return cstone::Box<double>(
                     box[0], box[1], box[2], box[3], box[4], box[5], BoundaryType::fixed,
-                    BoundaryType::fixed, BoundaryType::fixed);
+                    BoundaryType::fixed, periodicZ ? BoundaryType::periodic : BoundaryType::fixed);
         }
 
         /// fittedBox() of the source bounds widened by @p boxMargin (BHBOXMARGIN) times the extent
-        /// on every side: room for the bunch to grow before the box has to be resized.
-        cstone::Box<double> domainBox(const std::array<double, 6>& bounds, double boxMargin) {
+        /// on every side: room for the bunch to grow before the box has to be resized. With a
+        /// rest-frame @p period > 0 (bunch train) z spans exactly one period about the centre of
+        /// the sources and is periodic; the sources are folded into it (ZFold).
+        cstone::Box<double> domainBox(
+                const std::array<double, 6>& bounds, double boxMargin, double period = 0.0) {
             std::array<double, 6> limits = bounds;
             for (unsigned d = 0; d < 3; ++d) {
                 const double margin = boxMargin * (bounds[2 * d + 1] - bounds[2 * d]);
                 limits[2 * d] -= margin;
                 limits[2 * d + 1] += margin;
             }
-            return fittedBox(limits);
+            if (period > 0.0) {
+                const double centre = 0.5 * (bounds[4] + bounds[5]);
+                limits[4]           = centre - 0.5 * period;
+                limits[5]           = centre + 0.5 * period;
+            }
+            return fittedBox(limits, period > 0.0);
         }
 
         size_type countMarkedForDeletion(BarnesHutAlgorithm::ParticleContainer& particles) {
@@ -199,7 +261,7 @@ namespace opalx::spacecharge {
                 BHContainer& bh, BarnesHutAlgorithm::ParticleContainer& particles,
                 typename BHContainer::LocalIndex offset, size_type nLocal, double chargeScale,
                 double softening,
-                bool images, double planeZ, ZStretch stretch,
+                bool images, double planeZ, ZStretch stretch, ZFold fold,
                 std::optional<double> referenceRapidity = std::nullopt) {
             using ippl::nbody::getView;
             auto x  = getView<"Rx">(bh);
@@ -224,13 +286,22 @@ namespace opalx::spacecharge {
             const bool rapidity = referenceRapidity.has_value();
             const double wRef   = referenceRapidity.value_or(0.0);
             auto w              = rapidity ? getView<"w">(bh) : decltype(getView<"w">(bh))();
+            // Bunch train: the shift that folds z into the periodic box (the view is empty and
+            // never written otherwise).
+            const bool folded = fold.active();
+            auto zFold        = folded ? getView<"zFold">(bh) : decltype(getView<"zFold">(bh))();
 
             Kokkos::parallel_for(
                     "BarnesHutAlgorithm::pack", nLocal, KOKKOS_LAMBDA(const size_type i) {
                         const size_type j = off + i;
                         x(j)              = R(i)[0];
                         y(j)              = R(i)[1];
-                        z(j)              = stretch.apply(R(i)[2]);
+                        const double zs   = stretch.apply(R(i)[2]);
+                        const double s    = fold.shift(zs);
+                        z(j)              = zs - s;
+                        if (folded) {
+                            zFold(j) = s;
+                        }
                         px(j)             = P(i)[0];
                         py(j)             = P(i)[1];
                         pz(j)             = P(i)[2];
@@ -292,7 +363,8 @@ namespace opalx::spacecharge {
         template <class BHContainer>
         void copyBackParticles(
                 BHContainer& bh, BarnesHutAlgorithm::ParticleContainer& particles, double sign,
-                ZStretch stretch, const SlotField& allSources, bool secondChannel = false) {
+                ZStretch stretch, ZFold fold, const SlotField& allSources,
+                bool secondChannel = false) {
             using ippl::nbody::getView;
             const auto x  = getView<"Rx">(bh);
             const auto y  = getView<"Ry">(bh);
@@ -309,6 +381,9 @@ namespace opalx::spacecharge {
             using ChannelView = decltype(getView<"Cx">(bh));
             const auto cx     = secondChannel ? getView<"Cx">(bh) : ChannelView();
             const auto cy     = secondChannel ? getView<"Cy">(bh) : ChannelView();
+            // Bunch train: undo the fold with the shift that travelled with the particle.
+            const bool folded = fold.active();
+            const auto zFold  = folded ? getView<"zFold">(bh) : decltype(getView<"zFold">(bh))();
 
             auto R       = particles.R.getView();
             auto P       = particles.P.getView();
@@ -345,7 +420,8 @@ namespace opalx::spacecharge {
                             return;  // image charge
                         }
                         const size_type j = first + slot;
-                        R(k)     = Vector_t<double, 3>(x(j), y(j), stretch.invert(z(j)));
+                        const double zTree = folded ? z(j) + zFold(j) : z(j);
+                        R(k)     = Vector_t<double, 3>(x(j), y(j), stretch.invert(zTree));
                         P(k)     = Vector_t<double, 3>(px(j), py(j), pz(j));
                         dtOut(k) = dt(j);
                         ID(k)    = static_cast<index_type>(id(j));
@@ -425,11 +501,13 @@ namespace opalx::spacecharge {
          * applied here, exactly as in the copy-back. Sources are placed with rest-frame z;
          * @p planeZ is the rest-frame plane. With @p imageField a second sum over the image
          * charges alone writes their field to B (scratch for the boost), as the copy-back does.
+         * A bunch train (@p fold active) folds sources and targets into one period and sums
+         * @p replicas copies on each side, as the tree does.
          */
         void directSumFields(
                 BarnesHutAlgorithm::ParticleContainer& particles, double chargeScale,
                 double softening, double prefactor, bool images, double planeZ, ZStretch stretch,
-                bool imageField) {
+                bool imageField, ZFold fold = {}, int replicas = 0) {
             const size_type nLocal   = particles.getLocalNum();
             const size_type nSources = images ? 2 * nLocal : nLocal;
             const auto R             = particles.R.getView();
@@ -442,7 +520,8 @@ namespace opalx::spacecharge {
             Kokkos::View<double*> local("BarnesHutAlgorithm::directLocal", kValues * nSources);
             Kokkos::parallel_for(
                     "BarnesHutAlgorithm::directPack", nLocal, KOKKOS_LAMBDA(const size_type i) {
-                        const double z         = stretch.apply(R(i)[2]);
+                        const double zs        = stretch.apply(R(i)[2]);
+                        const double z         = zs - fold.shift(zs);
                         local(kValues * i)     = R(i)[0];
                         local(kValues * i + 1) = R(i)[1];
                         local(kValues * i + 2) = z;
@@ -507,18 +586,20 @@ namespace opalx::spacecharge {
             }
             using FieldView     = std::decay_t<decltype(particles.E.getView())>;
             const auto evaluate = [&](const FieldView& destination) {
-                const ryoanji::Vec3<double> unusedBox{1.0, 1.0, 1.0};  // numShells = 0: open
+                // Replica period per axis, 0 = no copies (see ryoanji::replicaPeriods).
+                const ryoanji::Vec3<double> periods{0.0, 0.0, fold.period};
+                const int shells = fold.active() ? replicas : 0;
 #if defined(USE_CUDA)
                 ryoanji::directSum<double>(
-                        first, first + nLocal, nAll, unusedBox, 0, device[0].data(),
+                        first, first + nLocal, nAll, periods, shells, device[0].data(),
                         device[1].data(), device[2].data(), device[3].data(), device[4].data(),
                         potential.data(), ax.data(), ay.data(), az.data());
 #else
                 // The CPU variant evaluates every target; only this rank's slice is used below.
                 ryoanji::directSum(
                         device[0].data(), device[1].data(), device[2].data(), device[4].data(),
-                        device[3].data(), static_cast<cstone::LocalIndex>(nAll), 1.0f, unusedBox,
-                        0, ax.data(), ay.data(), az.data(), potential.data());
+                        device[3].data(), static_cast<cstone::LocalIndex>(nAll), 1.0f, periods,
+                        shells, ax.data(), ay.data(), az.data(), potential.data());
 #endif
                 synchronizeDevice();
                 unpackDirectSum(destination, ax, ay, az, first, nLocal, prefactor);
@@ -721,11 +802,14 @@ namespace opalx::spacecharge {
          * The bunch counts as a box with edges sqrt(2 pi) sigma per axis (the volume of a
          * Gaussian with these rms sizes) holding @p total particles. An axis shorter than the
          * spacing holds a single layer, so a sheet (emission from a cathode) gets its 2D spacing
-         * and a line its 1D spacing. Moments are taken about the centre of @p bounds.
+         * and a line its 1D spacing. Moments are taken about the centre of @p bounds. In a bunch
+         * train (@p period > 0, rest frame) the longitudinal edge is at most one period: longer
+         * bunches overlap their neighbours, and the density is that of the train.
          */
         double meanSpacing(
                 BarnesHutAlgorithm::ParticleContainer& particles, ZStretch stretch,
-                const std::array<double, 6>& bounds, unsigned long long total) {
+                const std::array<double, 6>& bounds, unsigned long long total,
+                double period = 0.0) {
             const auto R           = particles.R.getView();
             const size_type nLocal = particles.getLocalNum();
             const double ox = 0.5 * (bounds[0] + bounds[1]), oy = 0.5 * (bounds[2] + bounds[3]),
@@ -752,6 +836,9 @@ namespace opalx::spacecharge {
             for (unsigned a = 0; a < 3; ++a) {
                 const double mean = m[a] / n;
                 edge[a] = std::sqrt(2.0 * Physics::pi * std::max(0.0, m[3 + a] / n - mean * mean));
+            }
+            if (period > 0.0) {
+                edge[2] = std::min(edge[2], period);
             }
             std::sort(edge.begin(), edge.end());
             double spacing = 0.0;
@@ -1458,10 +1545,24 @@ namespace opalx::spacecharge {
             std::snprintf(entry, sizeof(entry), " %s=%.2f", stage, deviceUsedGB());
             memoryTrace_m += entry;
         }
+        /// Global step of the current solve (test hook OPALX_BH_INJECT_HALO_MISMATCH).
+        long long currentStep_m = 0;
+        HaloMismatchInjection injection_m = haloMismatchInjection();
         bool imagesWereActive_m    = false;
         bool imagesWereFar_m       = false;
         double softening_m         = 0.0;  ///< Uniform h of the current solve.
+        /// Rest-frame period of a bunch train (gamma BHPERIODZ) of the current solve; 0 = open.
+        double period_m = 0.0;
         Statistics statistics_m;
+
+        /// Fold into the current periodic box (inactive for an isolated bunch).
+        ZFold treeFold() const {
+            if (!(period_m > 0.0)) {
+                return {};
+            }
+            const cstone::Box<double> box = bh_m->box();
+            return {box.zmin(), box.lz()};
+        }
 
     private:
         void checkPreconditions(const SpaceChargeSolveContext& context) const;
@@ -1573,7 +1674,7 @@ namespace opalx::spacecharge {
         }
         // Fixed boundaries: cstone keeps the box that updateDomainBox() sets before every sync
         // (an open box would be refitted without the guard against zero-extent axes).
-        const cstone::Box<double> box = domainBox(bounds, config_m.boxMargin);
+        const cstone::Box<double> box = domainBox(bounds, config_m.boxMargin, period_m);
         if (bh_m != nullptr) {
             // A new cstone domain in the existing container: its buffers, and the solver with
             // its multipole buffers, are kept. Freeing them grew the device memory at every
@@ -1605,25 +1706,33 @@ namespace opalx::spacecharge {
         // cstone updates its trees incrementally, which is only valid while the box keeps its
         // size: the box follows the sources by moving, and a resize rebuilds the domain (a resized
         // box in the old domain left ranks without particles and hung the traversal).
+        // A bunch train keeps z at one period (periodic): only the period itself (gamma changes)
+        // resizes it, and the box follows the sources along z as on the other axes.
         constexpr unsigned maxLevel        = cstone::maxTreeLevel<BHKeyType>{};
-        const cstone::Box<double> fitted   = domainBox(bounds, config_m.boxMargin);
+        const bool periodic                = period_m > 0.0;
+        const cstone::Box<double> fitted   = domainBox(bounds, config_m.boxMargin, period_m);
         const cstone::Box<double> previous = bh_m->box();
         const double lower[3]    = {previous.xmin(), previous.ymin(), previous.zmin()};
         const double edge[3]     = {previous.lx(), previous.ly(), previous.lz()};
         const double refitted[3] = {fitted.lx(), fitted.ly(), fitted.lz()};
         bool outgrown = false, oversized = false;
-        for (unsigned d = 0; d < 3; ++d) {
+        for (unsigned d = 0; d < (periodic ? 2u : 3u); ++d) {
             const double extent = bounds[2 * d + 1] - bounds[2 * d];
             outgrown  = outgrown || extent > edge[d];
             oversized = oversized || edge[d] > (1.0 + config_m.boxSlack) * refitted[d];
         }
+        const bool periodChanged =
+                periodic
+                && (previous.boundaryZ() != cstone::BoundaryType::periodic
+                    || std::abs(previous.lz() - period_m) > kPeriodTolerance * period_m);
 
-        if (outgrown || oversized) {
+        if (outgrown || oversized || periodChanged) {
             traceMemory("rebuild");
             ensureContainer(bounds, total, /*newDomain=*/true);  // with domainBox(bounds, boxMargin)
             traceMemory("built");
             ++statistics_m.boxRebuilds;
-            statistics_m.boxShrinkRebuilds += outgrown ? 0 : 1;
+            statistics_m.boxShrinkRebuilds += !outgrown && oversized ? 1 : 0;
+            statistics_m.periodRebuilds += !outgrown && !oversized ? 1 : 0;
         } else {
             // Recentre at every solve so the sources keep their keys: cstone refines by one level
             // per sync, and a bunch drifting through a resting box left overfull leaves (several
@@ -1643,7 +1752,7 @@ namespace opalx::spacecharge {
                 using cstone::BoundaryType;
                 bh_m->setBox(cstone::Box<double>(
                         moved[0], moved[1], moved[2], moved[3], moved[4], moved[5],
-                        BoundaryType::fixed, BoundaryType::fixed, BoundaryType::fixed));
+                        BoundaryType::fixed, BoundaryType::fixed, previous.boundaryZ()));
                 ++statistics_m.boxMoves;
             }
         }
@@ -1675,7 +1784,9 @@ namespace opalx::spacecharge {
         // leaf with sources, also one whose net charge is zero.
         params.G          = -1.0 / (4.0 * Physics::pi * Physics::epsilon_0);
         params.theta      = static_cast<float>(config_m.theta);
-        params.numShells  = 0;
+        // Bunch train: the copies -replicas..replicas along the periodic z axis alone (IPPL sums
+        // no Ewald term for a box periodic along one axis).
+        params.numShells  = period_m > 0.0 ? config_m.replicas : 0;
         params.multipoles = wanted;
         // --info 3: per-solve consistency checks of the sources ([bh.check]); a failed traversal
         // reports them regardless.
@@ -1727,7 +1838,7 @@ namespace opalx::spacecharge {
         const double chargeScale = std::abs(primary_m->getChargePerParticle()) / timeStep;
         packParticles(
                 *bh_m, *primary_m, offset, nLocal, chargeScale, softening_m, images, planeZ,
-                stretch, referenceRapidity);
+                stretch, treeFold(), referenceRapidity);
     }
 
     template <class Precision>
@@ -1754,10 +1865,22 @@ namespace opalx::spacecharge {
 
         IpplTimings::startTimer(syncTimer);
         bh_m->setUniformH(softening_m);  // BHSOFTENINGREL changes it every solve
-        if (config_m.kinematics == BarnesHutKinematics::Particle) {
-            ippl::nbody::syncGravBH<Precision, RelConserved, RelDependent>(*bh_m);
-        } else {
-            ippl::nbody::syncGravBH<Precision, Conserved, Dependent>(*bh_m);
+        try {
+            if (config_m.kinematics == BarnesHutKinematics::Particle) {
+                ippl::nbody::syncGravBH<Precision, RelConserved, RelDependent>(*bh_m);
+            } else if (period_m > 0.0) {
+                ippl::nbody::syncGravBH<Precision, FoldConserved, Dependent>(*bh_m);
+            } else {
+                ippl::nbody::syncGravBH<Precision, Conserved, Dependent>(*bh_m);
+            }
+            if (injection_m.step == currentStep_m && injection_m.times > 0) {
+                --injection_m.times;
+                throw cstone::HaloCountMismatch(
+                        "halo count mismatch injected by OPALX_BH_INJECT_HALO_MISMATCH");
+            }
+        } catch (...) {
+            IpplTimings::stopTimer(syncTimer);
+            throw;
         }
         if (!config_m.leafBasedSoftening) {
             // Halo slots that cstone grew or reused must carry the uniform softening too.
@@ -1820,7 +1943,7 @@ namespace opalx::spacecharge {
         primary_m->replaceLocalCount(nOwned);
         const double sign = primary_m->getChargePerParticle() < 0.0 ? -1.0 : 1.0;
         copyBackParticles(
-                *bh_m, *primary_m, sign, stretch, allSources,
+                *bh_m, *primary_m, sign, stretch, treeFold(), allSources,
                 config_m.kinematics == BarnesHutKinematics::Particle);
         primary_m->markMomentsDirty();
     }
@@ -1855,6 +1978,7 @@ namespace opalx::spacecharge {
             devStart = deviceUsedGB();
         }
 
+        currentStep_m = static_cast<long long>(context.stepState().step);
         enterSolveFrame(context.stepState().frames, *primary_m);
 
         // Rest frame (BINS with MAXBINS=1): z stretched by the mean gamma about the centre of
@@ -1877,6 +2001,8 @@ namespace opalx::spacecharge {
         std::array<double, 6> bounds = labBounds;
         bounds[4]                    = stretch.apply(labBounds[4]);
         bounds[5]                    = stretch.apply(labBounds[5]);
+        // Bunch train: lab spacing BHPERIODZ, gamma times longer in the rest frame (the z stretch).
+        period_m = config_m.periodZ * stretch.factor;
         const double planeZ          = stretch.apply(config_m.dirichletPlane.planeZ);
 
         const double extent = std::max({bounds[1] - bounds[0], bounds[3] - bounds[2],
@@ -1890,7 +2016,7 @@ namespace opalx::spacecharge {
         if (config_m.relativeSoftening > 0.0 && extent > 0.0) {
             // The density changes by orders of magnitude along a beamline; h follows it.
             softening_m = config_m.relativeSoftening
-                          * meanSpacing(*primary_m, stretch, bounds, total);
+                          * meanSpacing(*primary_m, stretch, bounds, total, period_m);
         }
         statistics_m.softening = softening_m;
         const bool images = imagesActive(context.stepState().step);
@@ -1979,17 +2105,21 @@ namespace opalx::spacecharge {
                 ++statistics_m.particleSolves;
                 statistics_m.maxGamma = sourceGamma;
             } else {
+                // A bunch train is folded about the centre of the sources, as the tree box is.
+                const ZFold fold =
+                        period_m > 0.0
+                                ? ZFold{0.5 * (bounds[4] + bounds[5]) - 0.5 * period_m, period_m}
+                                : ZFold{};
                 directSumFields(
                         *primary_m, chargeScale, softening, prefactor, sourceImages, planeZ,
-                        stretch, imageField);
+                        stretch, imageField, fold, config_m.replicas);
             }
             IpplTimings::stopTimer(directTimer);
             ++statistics_m.directSolves;
+            statistics_m.periodicSolves += period_m > 0.0 ? 1 : 0;
             statistics_m.imagePasses += imageField ? 1 : 0;
             result.backendSolves = 1;
         } else if (extent > 0.0) {
-            IpplTimings::startTimer(domainTimer);
-            const std::size_t buildsBefore     = statistics_m.containerBuilds;
             std::array<double, 6> sourceBounds = bounds;
             if (sourceImages) {
                 // The mirrored bunch extends the source region beyond the plane.
@@ -1997,28 +2127,56 @@ namespace opalx::spacecharge {
                 sourceBounds[5] = std::max(bounds[5], 2.0 * planeZ - bounds[4]);
             }
             const unsigned long long sources = sourceImages ? 2 * total : total;
-            ensureContainer(sourceBounds, sources);
-            updateDomainBox(sourceBounds, sources);
-            ensureSolver(sourceImages);
-            if (particleKinematics) {
-                solver_m->setHeavisideParams(
-                        {heavisideFrame, config_m.thetaV, config_m.velocityMoments,
-                         gaussNodes ? ryoanji::VelocityExpansion::Gauss2
-                                    : ryoanji::VelocityExpansion::Taylor});
+            // cstone throws HaloCountMismatch on every rank when the halo lists of the ranks disagree
+            // (before any halo is exchanged). The OPALX particles are untouched until the copy-back,
+            // so the solve is repeated once on a freshly built domain; a second mismatch is a
+            // collective SpaceChargeSolveFailure, for which the tracker writes an emergency checkpoint.
+            bool newDomain = false;
+            for (int attempt = 0;; ++attempt) {
+                IpplTimings::startTimer(domainTimer);
+                const std::size_t buildsBefore = statistics_m.containerBuilds;
+                ensureContainer(sourceBounds, sources, /*newDomain=*/attempt > 0);
+                updateDomainBox(sourceBounds, sources);
+                ensureSolver(sourceImages);
+                if (particleKinematics) {
+                    solver_m->setHeavisideParams(
+                            {heavisideFrame, config_m.thetaV, config_m.velocityMoments,
+                             gaussNodes ? ryoanji::VelocityExpansion::Gauss2
+                                        : ryoanji::VelocityExpansion::Taylor});
+                }
+                IpplTimings::stopTimer(domainTimer);
+                newDomain        = statistics_m.containerBuilds != buildsBefore;
+                newDomainSolve_m = newDomain;
+
+                IpplTimings::startTimer(newDomain ? packNewTimer : packTimer);
+                const size_type nLocal    = primary_m->getLocalNum();
+                const BHLocalIndex offset = prepareSlots(sourceImages ? 2 * nLocal : nLocal);
+                pack(offset, nLocal, context.stepState().timeStep, sourceImages, planeZ, stretch,
+                     particleKinematics ? std::optional<double>(heavisideFrame.wRef) : std::nullopt);
+                IpplTimings::stopTimer(newDomain ? packNewTimer : packTimer);
+
+                traceMemory("packed");
+                try {
+                    synchronize(newDomain);
+                    break;
+                } catch (const cstone::HaloCountMismatch& mismatch) {
+                    Inform m("BarnesHutAlgorithm");
+                    if (attempt > 0) {
+                        leaveSolveFrame(context.stepState().frames, *primary_m);
+                        memoryTrace_m.clear();
+                        throw SpaceChargeSolveFailure(
+                                "BarnesHutAlgorithm::solve",
+                                "TYPE=BH step " + std::to_string(currentStep_m) + ": "
+                                        + mismatch.what()
+                                        + ", also on a freshly built domain. The particles are "
+                                          "unchanged.");
+                    }
+                    ++statistics_m.haloRecoveries;
+                    m << level1 << "WARNING: TYPE=BH step " << currentStep_m << ": "
+                      << mismatch.what() << "; rebuilding the domain and repeating the solve."
+                      << endl;
+                }
             }
-            IpplTimings::stopTimer(domainTimer);
-            const bool newDomain = statistics_m.containerBuilds != buildsBefore;
-            newDomainSolve_m     = newDomain;
-
-            IpplTimings::startTimer(newDomain ? packNewTimer : packTimer);
-            const size_type nLocal    = primary_m->getLocalNum();
-            const BHLocalIndex offset = prepareSlots(sourceImages ? 2 * nLocal : nLocal);
-            pack(offset, nLocal, context.stepState().timeStep, sourceImages, planeZ, stretch,
-                 particleKinematics ? std::optional<double>(heavisideFrame.wRef) : std::nullopt);
-            IpplTimings::stopTimer(newDomain ? packNewTimer : packTimer);
-
-            traceMemory("packed");
-            synchronize(newDomain);
             traceMemory("synced");
 
             IpplTimings::startTimer(newDomain ? solveNewTimer : solveTimer);
@@ -2040,6 +2198,7 @@ namespace opalx::spacecharge {
             traceMemory("copied");
 
             ++statistics_m.solves;
+            statistics_m.periodicSolves += period_m > 0.0 ? 1 : 0;
             if (solverOrder_m == ippl::nbody::MultipoleOrder::DipoleQuadrupole) {
                 ++statistics_m.dipoleSolves;
             }
@@ -2127,8 +2286,9 @@ namespace opalx::spacecharge {
         // Bound for the exact sum (multipole errors are far smaller), times gamma for the boost;
         // only for a uniform softening.
         if (!config_m.leafBasedSoftening && softening_m > 0.0) {
-            // Image charges double the source charge.
-            const double totalCharge = (images ? 2.0 : 1.0)
+            // Image charges double the source charge; a bunch train adds 2 BHREPLICAS copies.
+            const double copies      = period_m > 0.0 ? 2.0 * config_m.replicas + 1.0 : 1.0;
+            const double totalCharge = copies * (images ? 2.0 : 1.0)
                                        * std::abs(primary_m->getChargePerParticle()) * stats.sumDt
                                        / context.stepState().timeStep;
             const double coulomb     = 1.0 / (4.0 * Physics::pi * Physics::epsilon_0);
@@ -2209,6 +2369,8 @@ namespace opalx::spacecharge {
         }
         try {
             return impl_m->solve(context);
+        } catch (const SpaceChargeSolveFailure&) {
+            throw;  // thrown on every rank together: the tracker handles it collectively
         } catch (const OpalException& error) {
             abortOnRank(error.where(), error.what());
         } catch (const std::exception& error) {
@@ -2231,11 +2393,16 @@ namespace opalx::spacecharge {
             << s.maxHaloParticles << " halo particles at most, "
             << s.restFrameSolves << " rest-frame boosts, "
             << s.imagePasses << " image-only passes, " << s.farImageSolves
-            << " far-image quadrupoles; " << s.containerBuilds << " domain builds = 1 initial + "
-            << s.boxRebuilds - s.boxShrinkRebuilds << " outgrown box (BHBOXMARGIN "
-            << impl_m->config().boxMargin << ") + " << s.boxShrinkRebuilds
-            << " oversized box (BHBOXSLACK " << impl_m->config().boxSlack << ") + "
-            << s.bucketRebuilds << " bucket size; " << s.boxMoves << " box moves.";
+            << " far-image quadrupoles, " << s.periodicSolves << " bunch-train solves (BHPERIODZ "
+            << impl_m->config().periodZ << " m, " << impl_m->config().replicas
+            << " copies per side), " << s.haloRecoveries
+            << " solves repeated on a fresh domain after a halo count mismatch; "
+            << s.containerBuilds << " domain builds = 1 initial + "
+            << s.boxRebuilds - s.boxShrinkRebuilds - s.periodRebuilds
+            << " outgrown box (BHBOXMARGIN " << impl_m->config().boxMargin << ") + "
+            << s.boxShrinkRebuilds << " oversized box (BHBOXSLACK " << impl_m->config().boxSlack
+            << ") + " << s.periodRebuilds << " changed period + " << s.bucketRebuilds
+            << " bucket size; " << s.boxMoves << " box moves.";
         return out.str();
     }
 

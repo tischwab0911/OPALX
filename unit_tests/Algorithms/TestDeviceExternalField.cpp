@@ -104,6 +104,10 @@ TEST_F(DeviceExternalFieldTest, PreparedOrderMakesDeviceFrameAndFieldWorkIndepen
             {1.}, {1.}, {&beam}, {0}, 1., "LF2", opalx::spacecharge::CartesianDomainConfig3D{});
     const auto particles = bunch.getParticleContainer();
     particles->createParticles(3);
+    // A tracking time step (the constructor leaves 0.5 / nr_z as a placeholder): hard-edge elements average
+    // their field over the step (AbsBeamline/HardEdgeTransit.h), and a 1 ps step keeps these particles inside
+    // the 3 m magnets for the whole step, so the kernels apply their full field.
+    bunch.setdT(1e-12);
     FlaggedBeamline line;
     DefaultVisitor visitor(line, false, false);
     std::array<std::array<double, 36>, 2> snapshots{};

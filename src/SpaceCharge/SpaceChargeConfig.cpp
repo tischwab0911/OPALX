@@ -208,6 +208,30 @@ namespace opalx::spacecharge {
                 throw OpalException(
                         "validateSpaceChargeConfig", "BHTHETAV must lie in the interval (0, 1].");
             }
+            if (!std::isfinite(config.periodZ) || config.periodZ < 0.0) {
+                throw OpalException(
+                        "validateSpaceChargeConfig", "BHPERIODZ must be finite and >= 0.");
+            }
+            if (config.periodZ > 0.0) {
+                if (config.replicas < 1 || config.replicas > 64) {
+                    throw OpalException(
+                            "validateSpaceChargeConfig", "BHREPLICAS must lie in [1, 64].");
+                }
+                // A plane at fixed z cannot repeat along z, and the Heaviside traversal has no
+                // periodic replicas.
+                if (config.dirichletPlane.enabled()) {
+                    throw OpalException(
+                            "validateSpaceChargeConfig",
+                            "BHPERIODZ > 0 (bunch train) cannot be combined with image charges "
+                            "of a grounded plane (ZEROFACE_R0Z / SHIFTED_GREENS_FUNCTION).");
+                }
+                if (config.kinematics == BarnesHutKinematics::Particle) {
+                    throw OpalException(
+                            "validateSpaceChargeConfig",
+                            "BHPERIODZ > 0 needs electrostatic or single-frame sources "
+                            "(BHRELATIVISTIC=FRAME); per-particle velocities are open-box only.");
+                }
+            }
             if (config.bucketSizeFocus == 0
                 || config.bucketSizeFocus > std::numeric_limits<unsigned>::max()
                 || config.bucketSize > std::numeric_limits<unsigned>::max()) {

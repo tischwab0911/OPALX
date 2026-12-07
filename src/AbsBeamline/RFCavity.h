@@ -56,6 +56,13 @@ public:
     /// Uniform hard-edge longitudinal RF field, with VOLT in MV/m and cosine phase.
     bool isIdeal() const { return type_m == CavityType::IDEAL; }
     void validateIdeal() const;
+    /// IDEAL gaps need no minimum number of steps: the bunch kernel integrates the hard-edge field exactly over
+    /// each step (HardEdgeTransit.h) and trackOnAxisParticle (autophasing) sub-steps the gap. The reference
+    /// particle still samples it, so its energy may be off by up to one step's kick per gap (it only feeds
+    /// diagnostics and the autophaser's entry energy). Field-map types keep the default.
+    int getRequiredNumberOfTimeSteps() const override {
+        return isIdeal() ? 0 : ElementBase::getRequiredNumberOfTimeSteps();
+    }
     bool isCyclotronGap() const { return static_cast<bool>(cyclotronProfile_m); }
     /// Clear the discrete model before a parser reconfiguration to another type.
     void clearCyclotronGap() { cyclotronProfile_m.reset(); }

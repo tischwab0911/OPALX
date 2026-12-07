@@ -14,7 +14,9 @@
 #include "Fields/FM2DDynamic.h"
 #include "Fields/FM3DDynamic.h"
 #include "Fields/Fieldmap.h"
+#include "AbsBeamline/HardEdgeTransit.h"
 #include "PartBunch/PartBunch.h"
+#include "Physics/Physics.h"
 #include "Physics/Units.h"
 #include "Steppers/BorisPusher.h"
 #include "Utilities/BiMap.h"
@@ -146,17 +148,41 @@ void RFCavity::apply(const std::shared_ptr<ParticleContainer_t>& pc) {
 
     if (isIdeal()) {
         const auto R            = pc->R.getView();
+        const auto P            = pc->P.getView();
         const auto E            = pc->E.getView();
         const auto length       = getGeometry().getElementLength();
         const auto apertureType = aperture_m.first;
         const auto ax           = aperture_m.second[0];
         const auto ay           = aperture_m.second[1];
         const double ez         = electricScale * Units::MVpm2Vpm;
+        const double amplitude  = scale * Units::MVpm2Vpm;
+        const double dt         = Kokkos::fabs(RefPartBunch_m->getdT());
+        // The step average of Ez = amplitude cos(freq t' + phase) along each particle's straight
+        // path through the gap (HardEdgeTransit.h), not its value at the step midpoint: the gap is
+        // a hard-edge field, so midpoint sampling gives each particle an integer number of kicks
+        // and an energy gain that depends on where its midpoints fall. The average is exact for
+        // the ballistic path and contains the transit-time factor of the time inside the gap.
         Kokkos::parallel_for(
                 "RFCavity::ideal", pc->getLocalNum(), KOKKOS_LAMBDA(size_t i) {
-                    if (R(i)[2] >= 0.0 && R(i)[2] < length
-                        && ApertureHelper::isInsideAperture(R(i)[0], R(i)[1], apertureType, ax, ay))
-                        E(i)[2] += ez;
+                    if (!(dt > 0.0)) {
+                        if (R(i)[2] >= 0.0 && R(i)[2] < length
+                            && ApertureHelper::isInsideAperture(
+                                    R(i)[0], R(i)[1], apertureType, ax, ay))
+                            E(i)[2] += ez;
+                        return;
+                    }
+                    const Vector_t<double, 3> p = P(i);
+                    const double toVelocity     = Physics::c / Kokkos::sqrt(1.0 + dot(p, p));
+                    const auto transit = hardEdgeTransit(R(i)[2], toVelocity * p[2], dt, length);
+                    if (transit.empty()) return;
+                    const double tau = transit.centre();
+                    if (!ApertureHelper::isInsideAperture(
+                                R(i)[0] + toVelocity * p[0] * tau, R(i)[1] + toVelocity * p[1] * tau,
+                                apertureType, ax, ay))
+                        return;
+                    const double inside = transit.duration();
+                    E(i)[2] += amplitude * Kokkos::cos(freq * (t + tau) + phase)
+                               * transitSinc(0.5 * freq * inside) * (inside / dt);
                 });
         return;
     }
@@ -730,8 +756,16 @@ double RFCavity::getAutoPhaseEstimate(
 }
 
 std::pair<double, double> RFCavity::trackOnAxisParticle(
-        const double& p0, const double& t0, const double& dt, const double& /*q*/,
+        const double& p0, const double& t0, const double& requestedDt, const double& /*q*/,
         const double& mass, std::ofstream* out) {
+    // The on-axis particle (autophasing) samples the field at step midpoints. An IDEAL gap is a hard-edge field,
+    // so a step comparable to the gap would quantize the gain and shift the crest found; resolve the gap with at
+    // least 200 steps, whatever the tracking time step.
+    double dt = requestedDt;
+    if (isIdeal()) {
+        const double maxStep = getGeometry().getElementLength() / (200.0 * Physics::c);
+        if (std::abs(dt) > maxStep) dt = std::copysign(maxStep, requestedDt);
+    }
     Vector_t<double, 3> p({0, 0, p0});
     double t = t0;
 

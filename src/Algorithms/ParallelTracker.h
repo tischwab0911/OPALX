@@ -333,6 +333,9 @@ public:
 
     /// @brief First half of the leapfrog step: push all active containers.
     void timeIntegration1(BorisPusher& pusher);
+    /// Checkpoint the start of the current step after a collective space-charge failure; see .cpp.
+    void writeEmergencyCheckpoint(
+            bool undoHalfDrift, std::size_t segmentIndex, unsigned long long stepsCompletedInSegment);
 
     /// @brief Second half: kick then push all active containers.
     void timeIntegration2(BorisPusher& pusher);
@@ -429,6 +432,10 @@ private:
     [[nodiscard]] opalx::spacecharge::CoordinateFrameTransforms makeSpaceChargeFrameTransforms()
             const;
     [[nodiscard]] SpaceChargeEmissionProgress spaceChargeEmissionProgress() const;
+    /// True when every emission source has emitted all its particles (or there is none), agreed over all MPI
+    /// ranks; collective. Recorded in checkpoints: a restart, which does not set up the sources again, is exact
+    /// only from such a checkpoint.
+    [[nodiscard]] bool allEmissionComplete() const;
 
     /// @brief Update reference trajectories and lab/reference coordinate transforms.
     void updateReference(const BorisPusher& pusher);
