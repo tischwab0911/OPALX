@@ -36,7 +36,7 @@ namespace opalx::spacecharge {
         // dispatch instead: if there are more backends in the future, we could come back to
         // std::visit and try to debug it properly.
         static_assert(
-                std::variant_size_v<SpaceChargeConfig> == 3, "Add construction for this algorithm");
+                std::variant_size_v<SpaceChargeConfig> == 4, "Add construction for this algorithm");
         std::unique_ptr<SpaceChargeAlgorithm> algorithm;
         if (auto* selected = std::get_if<CartesianPIC3DConfig>(&config)) {
             if (selected->backend == PoissonSolverType::ConjugateGradient) {
