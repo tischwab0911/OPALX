@@ -3,15 +3,24 @@ set (_SRCS
     AbstractTracker.cpp
     CavityAutophaser.cpp
     DefaultVisitor.cpp
-    DistributionMoments.cpp
     Flagger.cpp
     IndexMap.cpp
     ExternalFieldRayTracker.cpp
     DeviceExternalField.cpp
     PassiveRingProbe.cpp
+    CyclotronProbeRecorder.cpp
     OneTurnMap.cpp
+    ClosedOrbitInitialState.cpp
     ClosedOrbitSolver.cpp
+    MatchedCovariance.cpp
+    MatchedDistributionCovariance.cpp
+    SpaceChargeMap.cpp
+    SpaceChargeTransport.cpp
+    TransverseKvMatcher.cpp
     LinearMapEigenAnalysis.cpp
+    TpsClosedOrbitMap.cpp
+    TpsLinearMapAlgebra.cpp
+    TpsLinearTransferMap.cpp
     LinearTransferMapBuilder.cpp
     SpectralTunes.cpp
     OrbitThreader.cpp
@@ -34,23 +43,32 @@ set (HDRS
     CompensatedSum.h
     RungeKuttaTableau.h
     DefaultVisitor.h
-    DistributionMoments.h
     Flagger.h
     IndexMap.h
     ExternalFieldRayTracker.h
     DeviceExternalField.h
     PassiveProbe.h
+    CyclotronProbe.h
+    CyclotronProbeRecorder.h
     PassiveRingProbe.h
     OneTurnMap.h
     ClosedOrbitSolver.h
     LinearMapEigenAnalysis.h
+    TpsClosedOrbitMap.h
+    TpsLinearMapAlgebra.h
+    TpsLinearTransferMap.h
     LinearTransferMapBuilder.h
     SpectralTunes.h
-    LinearTransferMap.h
     OrbitThreader.h
     OrbitThreaderDiagnostics.h
     ParallelTracker.h
     ClosedOrbitInitialState.h
+    ClosedOrbitOptics.h
+    MatchedCovariance.h
+    MatchedDistributionCovariance.h
+    SpaceChargeMap.h
+    SpaceChargeTransport.h
+    TransverseKvMatcher.h
     TrackReferenceStep.h
     PartData.h
     PolynomialTimeDependence.h

@@ -15,8 +15,9 @@
  *
  * `SpaceChargeConfigBuilderTest` starts from parsed `FIELDSOLVER` and `EMISSIONSOURCE` commands:
  * the P3M shifted source plane, the choice between `RCUT` and `RCUT_CELLS` (by default a
- * mesh-tied cutoff of two cells), early rejection of `TYPE=CG` and of invalid mesh sizes, and
- * leaving compatibility checks to the validation step.
+ * mesh-tied cutoff of two cells), early rejection of `TYPE=CG` and of invalid mesh sizes,
+ * leaving compatibility checks to the validation step, and the FFT2D5 slice batch taken from
+ * `--2D5BatchSize`.
  *
  * The tests use configuration structs and command objects only; no particles or fields are
  * created.
@@ -36,6 +37,7 @@
 #include "Structure/EmissionSource.h"
 #include "Structure/FieldSolverCmd.h"
 #include "Utilities/OpalException.h"
+#include "Utilities/Options.h"
 
 namespace opalx::spacecharge {
     namespace {
@@ -80,6 +82,40 @@ namespace opalx::spacecharge {
             config.p3mCutoff          = 0.025;
             config.boundaryConditions = {boundary, boundary, boundary};
             return config;
+        }
+
+        TEST(SpaceChargeConfigTest, ExplicitOriginalModelPreservesDefaultAndRejectsOtherTypes) {
+            TestableFieldSolverCmd parsed;
+            EXPECT_EQ(parsed.getFFT2D5Model(), "ORIGINAL");
+            EXPECT_FALSE(parsed.hasFFT2D5Model());
+            parsed.setFFT2D5Model("ORIGINAL");
+            EXPECT_TRUE(parsed.hasFFT2D5Model());
+            EXPECT_EQ(parsed.getFFT2D5Model(), "ORIGINAL");
+            parsed.setType("FFT");
+            EXPECT_THROW((void)buildSpaceChargeConfig(parsed, {}), OpalException);
+        }
+
+        TEST(SpaceChargeConfigTest, CoastingKvNeedsExplicitCurrentAndRejectsMeshModels) {
+            TestableFieldSolverCmd parsed;
+            parsed.setType("KV");
+            EXPECT_THROW((void)buildSpaceChargeConfig(parsed, {}), OpalException);
+            Attributes::setReal(*parsed.findAttribute("CURRENT"), 1000);
+            const auto config = buildSpaceChargeConfig(parsed, {});
+            ASSERT_TRUE(std::holds_alternative<CoastingKvConfig>(config));
+            EXPECT_DOUBLE_EQ(std::get<CoastingKvConfig>(config).current, 1000);
+            EXPECT_EQ(makeCartesianDomainConfig(config).layoutType, ParticleLayoutType::Spatial);
+            for (const char* name : {"RCUT", "RCUT_CELLS", "REPEAT_SPACING", "NX"}) {
+                TestableFieldSolverCmd invalid;
+                invalid.setType("KV");
+                Attributes::setReal(*invalid.findAttribute("CURRENT"), 1000);
+                ASSERT_NE(invalid.findAttribute(name), nullptr);
+                Attributes::setReal(*invalid.findAttribute(name), 1);
+                EXPECT_THROW((void)buildSpaceChargeConfig(invalid, {}), OpalException);
+            }
+            Attributes::setReal(*parsed.findAttribute("CURRENT"), -1);
+            EXPECT_THROW((void)buildSpaceChargeConfig(parsed, {}), OpalException);
+            parsed.setType("NONE");
+            EXPECT_THROW((void)buildSpaceChargeConfig(parsed, {}), OpalException);
         }
 
         TEST(SpaceChargeConfigTest, DerivesP3MParticleLayoutAndBoundaryMode) {
@@ -137,6 +173,36 @@ namespace opalx::spacecharge {
             config                = p3mConfig(FieldBoundaryCondition::Open);
             config.dirichletPlane = {.kind = DirichletPlaneType::ImageCharge};
             EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(config)), OpalException);
+        }
+
+        TEST(SpaceChargeConfigTest, ValidatesRepeatedBunchCopies) {
+            CartesianPIC3DConfig open;
+            open.backend       = PoissonSolverType::Open;
+            open.repeatCount   = 3;
+            open.repeatSpacing = 0.0542;
+            EXPECT_NO_THROW(validateSpaceChargeConfig(SpaceChargeConfig(open)));
+            const PoissonSolverConfig poisson = makePoissonSolverConfig(open);
+            EXPECT_EQ(poisson.repeatCount, 3);
+            EXPECT_DOUBLE_EQ(poisson.repeatSpacing, 0.0542);
+
+            auto p3m          = p3mConfig(FieldBoundaryCondition::Open);
+            p3m.repeatCount   = 2;
+            p3m.repeatSpacing = 0.0542;
+            EXPECT_NO_THROW(validateSpaceChargeConfig(SpaceChargeConfig(p3m)));
+
+            auto invalid          = open;
+            invalid.repeatSpacing = 0.0;
+            EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(invalid)), OpalException);
+            invalid             = open;
+            invalid.repeatCount = -1;
+            EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(invalid)), OpalException);
+            invalid                     = open;
+            invalid.dirichletPlane.kind = DirichletPlaneType::ShiftedGreen;
+            EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(invalid)), OpalException);
+            auto periodic          = p3mConfig(FieldBoundaryCondition::Periodic);
+            periodic.repeatCount   = 1;
+            periodic.repeatSpacing = 0.0542;
+            EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(periodic)), OpalException);
         }
 
         TEST(SpaceChargeConfigTest, P3MAcceptsAnyBinCount) {
@@ -529,6 +595,31 @@ namespace opalx::spacecharge {
             EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(config)), OpalException);
             config.softening = std::numeric_limits<double>::infinity();
             EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(config)), OpalException);
+        }
+
+        TEST(SpaceChargeConfigBuilderTest, TakesFFT2D5SliceBatchFromCommandLineOption) {
+            TestableFieldSolverCmd command;
+            command.setType("FFT2D5");
+            command.setNX(8);
+            command.setNY(8);
+            command.setNZ(8);
+            command.setRefPathFileName("design-path.dat");
+            const int previous = Options::fft2d5BatchSize;
+            // 0 means --2D5BatchSize was not given.
+            for (const auto& [option, expected] :
+                 {std::pair{0, 64}, std::pair{1, 1}, std::pair{8, 8}}) {
+                Options::fft2d5BatchSize = option;
+                const auto config = std::get<FFT2D5Config>(buildSpaceChargeConfig(command, {}));
+                EXPECT_EQ(config.sliceBatchSize, expected) << "option " << option;
+                EXPECT_EQ(config.referencePathFile, "design-path.dat");
+            }
+            Options::fft2d5BatchSize = previous;
+
+            FFT2D5Config invalid;
+            for (const int batch : {-1, 0}) {
+                invalid.sliceBatchSize = batch;
+                EXPECT_THROW(validateSpaceChargeConfig(SpaceChargeConfig(invalid)), OpalException);
+            }
         }
 
     }  // namespace

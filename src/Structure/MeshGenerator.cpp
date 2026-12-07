@@ -1,7 +1,9 @@
 #include "Structure/MeshGenerator.h"
 #include "AbsBeamline/FieldmapElement.h"
 #include "AbsBeamline/Multipole.h"
+#include "AbsBeamline/ScalingFFAMagnet.h"
 #include "AbsBeamline/Solenoid.h"
+#include "AbsBeamline/TravelingWave.h"
 #include "AbstractObjects/OpalData.h"
 #include "Physics/Physics.h"
 #include "Utilities/Util.h"
@@ -10,6 +12,7 @@
 #include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <vector>
 
 extern Inform* gmsg;
@@ -107,11 +110,27 @@ void MeshGenerator::setDriftReference(const double minor, const double major) {
     driftMajor_m        = major;
 }
 
+void MeshGenerator::addProbe(const Vector_t<double, 3>& start, const Vector_t<double, 3>& end) {
+    MeshData mesh;
+    mesh.type_m                        = PROBE;
+    constexpr double displayHalfHeight = .5;
+    mesh.vertices_m                    = {
+            {start(0), -displayHalfHeight, start(2)},
+            {end(0), -displayHalfHeight, end(2)},
+            {end(0), displayHalfHeight, end(2)},
+            {start(0), displayHalfHeight, start(2)}};
+    mesh.triangles_m = {{0, 1, 2}, {0, 2, 3}};
+    elements_m.push_back(std::move(mesh));
+}
+
 void MeshGenerator::add(const ElementBase& element) {
     double start = 0.0;
 
     MeshData mesh;
-    if (element.getType() == ElementType::SBEND) {
+    if (element.getType() == ElementType::SCALINGFFAMAGNET) {
+        mesh        = getScalingFFA(static_cast<const ScalingFFAMagnet&>(element));
+        mesh.type_m = mesh.triangles_m.empty() ? OTHER : SCALINGFFA;
+    } else if (element.getType() == ElementType::SBEND) {
         const auto aperture      = element.getAperture();
         const Geometry& geometry = element.getGeometry();
         // Unbounded tracking apertures do not describe a drawable magnet body.
@@ -181,27 +200,45 @@ void MeshGenerator::add(const ElementBase& element) {
         length     = end - start;
         auto apert = element.getAperture();
 
+        // Only the local display dimensions are replaced. In particular, do not
+        // turn an unbounded tracking aperture into a particle-loss boundary.
+        if ((element.getType() == ElementType::RFCAVITY
+             || element.getType() == ElementType::TRAVELINGWAVE)
+            && (apert.first == ApertureType::RECTANGULAR || apert.first == ApertureType::ELLIPTICAL)
+            && (apert.second.size() < 2 || !isBoundedMeshHalfSize(apert.second[0])
+                || !isBoundedMeshHalfSize(apert.second[1]))) {
+            apert.second = {
+                    hasDriftReference_m ? driftMinor_m : 0.05,
+                    hasDriftReference_m ? driftMajor_m : 0.05};
+        }
+
         if (apert.second.size() >= 2 && isBoundedMeshHalfSize(apert.second[0])
             && isBoundedMeshHalfSize(apert.second[1])) {
-            switch (apert.first) {
-                case ApertureType::RECTANGULAR:
-                    mesh = getBox(length, apert.second[0], apert.second[1], 1.0);
-                    break;
-                case ApertureType::ELLIPTICAL:
-                    if (element.getType() == ElementType::MULTIPOLE
-                        && static_cast<const Multipole*>(&element)->getMaxNormalComponentIndex()
-                                   == 2) {
-                        mesh = getQuadrupole(length, apert.second[0], apert.second[1], 1.0);
-                    } else if (element.getType() == ElementType::RFCAVITY) {
-                        mesh = getRFCavity(length, apert.second[0], apert.second[1]);
-                    } else if (element.getType() == ElementType::TRAVELINGWAVE) {
-                        mesh = getTravelingWave(length, apert.second[0], apert.second[1]);
-                    } else {
-                        mesh = getCylinder(length, apert.second[0], apert.second[1], 1.0);
-                    }
-                    break;
-                default:
-                    break;
+            if (element.getType() == ElementType::TRAVELINGWAVE
+                && (apert.first == ApertureType::RECTANGULAR
+                    || apert.first == ApertureType::ELLIPTICAL)) {
+                const auto& cavity = static_cast<const TravelingWave&>(element);
+                mesh               = getTravelingWave(
+                        length, apert.second[0], apert.second[1], cavity.getNumCells());
+            } else {
+                switch (apert.first) {
+                    case ApertureType::RECTANGULAR:
+                        mesh = getBox(length, apert.second[0], apert.second[1], 1.0);
+                        break;
+                    case ApertureType::ELLIPTICAL:
+                        if (element.getType() == ElementType::MULTIPOLE
+                            && static_cast<const Multipole*>(&element)->getMaxNormalComponentIndex()
+                                       == 2) {
+                            mesh = getQuadrupole(length, apert.second[0], apert.second[1], 1.0);
+                        } else if (element.getType() == ElementType::RFCAVITY) {
+                            mesh = getRFCavity(length, apert.second[0], apert.second[1]);
+                        } else {
+                            mesh = getCylinder(length, apert.second[0], apert.second[1], 1.0);
+                        }
+                        break;
+                    default:
+                        break;
+                }
             }
         }
 
@@ -468,7 +505,17 @@ void MeshGenerator::write(const std::string& fname) {
     out << indent << indent << "exportVTK()\n\n";
 
     out << indent << "mesh = pv.read(vtk_file)\n";
+    // Unsupported element families can produce a valid but empty VTK dataset.
+    // Reject it before color reduction or add_mesh(), both of which need geometry.
+    out << indent << "if mesh.n_points == 0 or mesh.n_cells == 0:\n";
+    out << indent << indent
+        << "sys.stderr.write(\"No renderable element geometry in this file. \"\n";
+    out << indent << indent
+        << "                 \"Some element types do not yet provide a display mesh.\\n\")\n";
+    out << indent << indent << "return 1\n";
     out << indent << "plotter = pv.Plotter()\n";
+    // Correctly composite translucent detector planes against opaque bodies.
+    out << indent << "plotter.enable_depth_peeling()\n";
     out << indent << "add_mesh_kwargs = {}\n";
     out << indent << "active_scalars_name = mesh.active_scalars_name\n";
     out << indent << "if active_scalars_name is not None:\n";
@@ -492,6 +539,8 @@ void MeshGenerator::write(const std::string& fname) {
     out << indent << indent << indent << indent << "('RFCavity', (1.0, 1.0, 0.0)),\n";
     out << indent << indent << indent << indent << "('TravelingWave', (0.0, 0.6, 0.0)),\n";
     out << indent << indent << indent << indent << "('Drift', (0.0, 0.0, 1.0)),\n";
+    out << indent << indent << indent << indent << "('ScalingFFA', (0.0, 0.65, 0.65)),\n";
+    out << indent << indent << indent << indent << "('Probe', (0.65, 0.65, 0.65)),\n";
     out << indent << indent << indent << "]\n";
     out << indent << indent << indent << "present = []\n";
     out << indent << indent << indent << "for label, color in legend:\n";
@@ -612,7 +661,9 @@ void MeshGenerator::write(const std::string& fname) {
     out << indent << "lookup_table.append([1.0, 0.5411764706, 0.0, 1.0])\n";
     out << indent << "lookup_table.append([1.0, 1.0, 0.0, 1.0])\n";
     out << indent << "lookup_table.append([0.0, 0.6, 0.0, 1.0])\n";
-    out << indent << "lookup_table.append([0.0, 0.0, 1.0, 1.0])\n\n";
+    out << indent << "lookup_table.append([0.0, 0.0, 1.0, 1.0])\n";
+    out << indent << "lookup_table.append([0.0, 0.65, 0.65, 1.0])\n";
+    out << indent << "lookup_table.append([0.65, 0.65, 0.65, 0.3])\n\n";
 
     out << indent << "decodeVertices()\n\n";
 
@@ -634,6 +685,16 @@ void MeshGenerator::write(const std::string& fname) {
            "tmp_color[3]))\n";
     out << indent << indent << indent << "cellCounter += 1\n";
 
+    // Vertex-only meshes represent zero-field design arcs; preserve them as
+    // VTK_LINE cells instead of drawing a solid fictitious magnet.
+    out << indent << indent << "if not triangles[i]:\n";
+    out << indent << indent << indent << "for j in range(1, len(vertices[i]) // 3):\n";
+    out << indent << indent << indent << indent
+        << "triangles_str += '2 %d %d\\n' % (startIdx+j-1, startIdx+j)\n";
+    out << indent << indent << indent << indent << "cellTypes_str += '3\\n'\n";
+    out << indent << indent << indent << indent << "color_str += '0.5 0.5 0.5 1\\n'\n";
+    out << indent << indent << indent << indent << "cellCounter += 1\n";
+
     out << indent << indent << "startIdx = vertexCounter\n\n";
 
     out << indent << "fh = open('" << fname << "_ElementPositions.vtk','w')\n";
@@ -643,7 +704,8 @@ void MeshGenerator::write(const std::string& fname) {
     out << indent << "fh.write(\"POINTS \" + str(vertexCounter) + \" float\\n\")\n";
     out << indent << "fh.write(vertices_str)\n";
     out << indent
-        << "fh.write(\"CELLS \" + str(cellCounter) + \" \" + str(cellCounter * 4) + \"\\n\")\n";
+        << "fh.write(\"CELLS \" + str(cellCounter) + \" \" + str(sum(len(line.split()) for line in "
+           "triangles_str.splitlines())) + \"\\n\")\n";
     out << indent << "fh.write(triangles_str)\n";
     out << indent << "fh.write(\"CELL_TYPES \" + str(cellCounter) + \"\\n\")\n";
     out << indent << "fh.write(cellTypes_str)\n";
@@ -676,7 +738,9 @@ void MeshGenerator::write(const std::string& fname) {
     out << indent << "lookup_table.append([1.0, 0.5411764706, 0.0])\n";
     out << indent << "lookup_table.append([1.0, 1.0, 0.0])\n";
     out << indent << "lookup_table.append([0.0, 0.6, 0.0])\n";
-    out << indent << "lookup_table.append([0.0, 0.0, 1.0])\n\n";
+    out << indent << "lookup_table.append([0.0, 0.0, 1.0])\n";
+    out << indent << "lookup_table.append([0.0, 0.65, 0.65])\n";
+    out << indent << "lookup_table.append([0.65, 0.65, 0.65])\n\n";
 
     out << indent << "decodeVertices()\n\n";
 
@@ -1375,6 +1439,81 @@ MeshData MeshGenerator::getSBend(
     return mesh;
 }
 
+MeshData MeshGenerator::getScalingFFA(const ScalingFFAMagnet& magnet) {
+    const auto c        = magnet.getConfig();
+    const double radius = std::abs(c.r0_m);
+    const double length = magnet.getGeometry().getArcLength();
+    MeshData mesh;
+    // Placement has already resolved the fringe model and nominal arc. Do not
+    // infer geometry from field strengths, arbitrary apertures or fringe tails.
+    if (!std::isfinite(radius) || !(radius > 0) || !std::isfinite(length) || !(length > 0)
+        || !std::isfinite(c.rMin_m) || !(c.rMin_m > 0) || !std::isfinite(c.rMax_m)
+        || !(c.rMax_m > c.rMin_m) || !std::isfinite(c.verticalExtent_m) || !(c.verticalExtent_m > 0)
+        || !std::isfinite(c.tanDelta_m) || !std::isfinite(c.phiStart_m))
+        return mesh;
+    const double span = length / radius;
+    if (!std::isfinite(span)) return mesh;
+    const double sign = std::copysign(1., c.r0_m);
+    // Bounded display tessellation, independent of tracking steps/particle count.
+    const unsigned angular = static_cast<unsigned>(
+            std::clamp(std::ceil(std::max(span / (Physics::pi / 36.), length / .25)), 4., 512.));
+    auto point = [&](double r, double phi, double y) {
+        // Exact inverse of ScalingFFASupport's chart, also for negative R0.
+        // The historical element helper does not implement that signed inverse.
+        return Vector_t<double, 3>(sign * r * std::cos(phi) - c.r0_m, y, r * std::sin(phi));
+    };
+    if (magnet.getDipoleConstant() == 0) {
+        for (unsigned a = 0; a <= angular; ++a)
+            mesh.vertices_m.push_back(
+                    point(radius, c.phiStart_m + span * (double(a) / angular - .5), 0));
+        return mesh;
+    }
+    const double twist = std::abs(c.tanDelta_m * (std::log(c.rMax_m) - std::log(c.rMin_m)));
+    if (!std::isfinite(twist)
+        || !std::isfinite(
+                c.phiStart_m + span + c.tanDelta_m * (std::log(c.rMin_m) - std::log(radius)))
+        || !std::isfinite(
+                c.phiStart_m + span + c.tanDelta_m * (std::log(c.rMax_m) - std::log(radius))))
+        return mesh;
+    const unsigned radial = static_cast<unsigned>(std::clamp(
+            std::ceil(std::max((c.rMax_m - c.rMin_m) / .05, twist / (Physics::pi / 36.))), 2.,
+            128.));
+    auto index            = [=](unsigned r, unsigned a, unsigned top) {
+        return 2 * (r * (angular + 1) + a) + top;
+    };
+    for (unsigned r = 0; r <= radial; ++r) {
+        const double rho   = c.rMin_m + (c.rMax_m - c.rMin_m) * double(r) / radial;
+        const double shift = c.tanDelta_m * (std::log(rho) - std::log(radius));
+        for (unsigned a = 0; a <= angular; ++a) {
+            const double phi = c.phiStart_m + shift + span * (double(a) / angular - .5);
+            mesh.vertices_m.push_back(point(rho, phi, -c.verticalExtent_m));
+            mesh.vertices_m.push_back(point(rho, phi, c.verticalExtent_m));
+        }
+    }
+    auto quad = [&](unsigned a, unsigned b, unsigned c0, unsigned d) {
+        // The (radius, azimuth, height) chart has determinant -sign(R0).
+        // Reverse winding once so both bend directions have outward normals.
+        if (sign > 0) std::swap(b, d);
+        mesh.triangles_m.emplace_back(a, b, c0);
+        mesh.triangles_m.emplace_back(a, c0, d);
+    };
+    for (unsigned r = 0; r < radial; ++r) {
+        for (unsigned a = 0; a < angular; ++a) {
+            quad(index(r, a, 1), index(r + 1, a, 1), index(r + 1, a + 1, 1), index(r, a + 1, 1));
+            quad(index(r, a, 0), index(r, a + 1, 0), index(r + 1, a + 1, 0), index(r + 1, a, 0));
+        }
+        quad(index(r, 0, 0), index(r + 1, 0, 0), index(r + 1, 0, 1), index(r, 0, 1));
+        quad(index(r, angular, 0), index(r, angular, 1), index(r + 1, angular, 1),
+             index(r + 1, angular, 0));
+    }
+    for (unsigned a = 0; a < angular; ++a) {
+        quad(index(0, a, 0), index(0, a, 1), index(0, a + 1, 1), index(0, a + 1, 0));
+        quad(index(radial, a, 0), index(radial, a + 1, 0), index(radial, a + 1, 1),
+             index(radial, a, 1));
+    }
+    return mesh;
+}
+
 MeshData MeshGenerator::getQuadrupole(
         double length, double minor, double major, double formFactor) {
     MeshData mesh;
@@ -1456,28 +1595,80 @@ MeshData MeshGenerator::getRFCavity(double length, double minor, double major) {
     return mesh;
 }
 
-MeshData MeshGenerator::getTravelingWave(double length, double minor, double major) {
-    const double boreMinor            = 0.48 * minor;
-    const double boreMajor            = 0.48 * major;
-    const std::vector<double> profile = {0.92, 1.05, 0.92, 1.05, 0.92, 1.05, 0.92, 1.05};
-
+MeshData MeshGenerator::getTravelingWave(double length, double minor, double major, int numCells) {
     MeshData mesh;
-    const auto appendTubeSegment = [&](const double zStart, const double segmentLength,
-                                       const double scale) {
-        if (segmentLength <= 1e-12) {
-            return;
-        }
-        MeshData segment =
-                getTube(segmentLength, boreMinor, boreMajor, scale * minor, scale * major);
-        translateMesh(segment, 0.0, 0.0, zStart);
-        appendMesh(mesh, segment);
-    };
-    const double segmentLength = length / static_cast<double>(profile.size());
-    double z                   = 0.0;
-    for (double scale : profile) {
-        appendTubeSegment(z, segmentLength, scale);
-        z += segmentLength;
+    constexpr unsigned azimuthalSamples = 36;
+    constexpr unsigned cellSamples      = 16;
+    if (!std::isfinite(length) || length <= 0.0 || !isBoundedMeshHalfSize(minor)
+        || !isBoundedMeshHalfSize(major) || numCells <= 0) {
+        return mesh;
     }
+    // Nine end/profile rings plus cellSamples rings per accelerating cell;
+    // two further rings define the bore. MeshData uses unsigned vertex indices.
+    const size_t outerRings = size_t(numCells) * cellSamples + 9;
+    if (outerRings + 2 > std::numeric_limits<unsigned>::max() / (2 * azimuthalSamples)) {
+        return mesh;
+    }
+    const double pitch = length / (double(numCells) + 2.0);
+    if (pitch == 0.0) return mesh;
+    const double scale = std::min(1.0, .8 * pitch / std::max(minor, major));
+    minor *= scale;
+    major *= scale;
+
+    // A continuous surface of revolution avoids overlapping individual tubes.
+    // The rounded cell profile joins a short constant-radius neck at each end.
+    const std::vector<std::pair<double, double>> inlet{
+            {0., .65}, {.12 * pitch, .65}, {.20 * pitch, .36}, {.75 * pitch, .36}, {pitch, .48}};
+    auto profile = inlet;
+    profile.reserve(outerRings);
+    for (int cell = 0; cell < numCells; ++cell) {
+        for (unsigned sample = 1; sample <= cellSamples; ++sample) {
+            const double t = double(sample) / cellSamples;
+            double radius  = .48;
+            if (t > .125 && t < .875) {
+                const double sine = std::sin(Physics::pi * (t - .125) / .75);
+                radius += .52 * sine * sine;
+            }
+            profile.emplace_back((1.0 + cell + t) * pitch, radius);
+        }
+    }
+    for (size_t i = inlet.size() - 1; i-- > 0;)
+        profile.emplace_back(length - inlet[i].first, inlet[i].second);
+
+    mesh.vertices_m.reserve((outerRings + 2) * azimuthalSamples);
+    mesh.triangles_m.reserve(2 * (outerRings + 2) * azimuthalSamples);
+    const auto addRing = [&](double z, double radius) {
+        for (unsigned i = 0; i < azimuthalSamples; ++i) {
+            const double angle = Physics::two_pi * i / azimuthalSamples;
+            mesh.vertices_m.emplace_back(
+                    radius * major * std::cos(angle), radius * minor * std::sin(angle), z);
+        }
+    };
+    for (const auto& [z, radius] : profile)
+        addRing(z, radius);
+    const unsigned boreStart = mesh.vertices_m.size();
+    addRing(0., .22);
+    const unsigned boreEnd = mesh.vertices_m.size();
+    addRing(length, .22);
+    for (unsigned i = 0; i < azimuthalSamples; ++i) {
+        const unsigned next = (i + 1) % azimuthalSamples;
+        for (size_t ring = 0; ring + 1 < outerRings; ++ring) {
+            const unsigned a = ring * azimuthalSamples + i;
+            const unsigned b = ring * azimuthalSamples + next;
+            const unsigned c = a + azimuthalSamples, d = b + azimuthalSamples;
+            mesh.triangles_m.emplace_back(a, b, c);
+            mesh.triangles_m.emplace_back(b, d, c);
+        }
+        // Inner wall faces the bore; annular end faces join it to the outer wall.
+        mesh.triangles_m.emplace_back(boreStart + i, boreEnd + i, boreStart + next);
+        mesh.triangles_m.emplace_back(boreStart + next, boreEnd + i, boreEnd + next);
+        mesh.triangles_m.emplace_back(i, boreStart + i, next);
+        mesh.triangles_m.emplace_back(next, boreStart + i, boreStart + next);
+        const unsigned end = (outerRings - 1) * azimuthalSamples;
+        mesh.triangles_m.emplace_back(end + i, end + next, boreEnd + i);
+        mesh.triangles_m.emplace_back(end + next, boreEnd + next, boreEnd + i);
+    }
+    mesh.decorations_m.emplace_back(Vector_t<double, 3>(0.), Vector_t<double, 3>(0., 0., length));
     return mesh;
 }
 

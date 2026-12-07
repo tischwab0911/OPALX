@@ -29,6 +29,8 @@
 
 #include <gtest/gtest.h>
 
+#include "../TemporaryDirectory.h"
+
 #include "AbstractObjects/OpalData.h"
 #include "Algorithms/Quaternion.hpp"
 #include "PartBunch/BunchStateHandler.h"
@@ -39,9 +41,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
 #include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -57,7 +59,6 @@ namespace opalx::spacecharge {
                 int argc    = 0;
                 char** argv = nullptr;
                 ippl::initialize(argc, argv);
-                OpalData::getInstance()->storeInputFn("cartesian_pic3d_algorithms.opal");
                 gmsg                = new Inform(nullptr, -1);
                 Options::enableHDF5 = false;
             }
@@ -65,10 +66,27 @@ namespace opalx::spacecharge {
             static void TearDownTestSuite() {
                 delete gmsg;
                 gmsg = nullptr;
-                std::remove("cartesian_pic3d_algorithms.stat");
-                std::remove("cartesian_pic3d_algorithms.lbal");
                 ippl::finalize();
             }
+
+            void SetUp() override {
+                auto* opal           = OpalData::getInstance();
+                savedInput_m         = opal->getInputFn();
+                const auto directory = outputDirectory_m.create(
+                        "opalx-cartesian_pic3d_algorithms", ippl::Comm->getCommunicator());
+                opal->storeInputFn((directory / "cartesian_pic3d_algorithms.opal").string());
+            }
+
+            void TearDown() override {
+                // Diagnostic writers created in the test body have closed before cleanup.
+                ippl::Comm->barrier();
+                OpalData::getInstance()->storeInputFn(savedInput_m);
+                outputDirectory_m.reset();
+                ippl::Comm->barrier();
+            }
+
+            opalx::test::TemporaryDirectory outputDirectory_m;
+            std::string savedInput_m;
 
             struct Run {
                 CartesianDomain<double, 3> domain;
@@ -114,7 +132,6 @@ namespace opalx::spacecharge {
                     Kokkos::deep_copy(particles.dt.getView(), dt);
                     pose.transformBunchTo(particles.R.getView(), particles.getLocalNum());
                     pose.rotateBunchTo(particles.P.getView(), particles.getLocalNum());
-                    particles.updateMoments();
 
                     secondary.createParticles(1);
                     secondary.setM(Physics::m_e);
@@ -258,7 +275,6 @@ namespace opalx::spacecharge {
                 for (std::size_t i = 0; i < particles.getLocalNum(); ++i)
                     positions(i)[2] += zShift;
                 Kokkos::deep_copy(particles.R.getView(), positions);
-                particles.updateMoments();
             }
 
             static CartesianPIC3DConfig binnedP3MConfig(std::size_t maximumBins) {
@@ -277,8 +293,6 @@ namespace opalx::spacecharge {
                 for (std::size_t i = 0; i < momenta.size(); ++i)
                     momentum(i) = Vector(0.0, 0.0, momenta[i]);
                 Kokkos::deep_copy(particles.P.getView(), momentum);
-                particles.markMomentsDirty();
-                particles.updateMoments();
             }
         };
 
@@ -336,7 +350,6 @@ namespace opalx::spacecharge {
                     for (std::size_t i = 0; i < run->particles.getLocalNum(); ++i)
                         positions(i)[2] += planeZ;
                     Kokkos::deep_copy(run->particles.R.getView(), positions);
-                    run->particles.updateMoments();
                 }
 
                 for (std::size_t step : {0u, 1u}) {
@@ -435,8 +448,6 @@ namespace opalx::spacecharge {
             for (std::size_t i = 0; i < placed.size(); ++i)
                 positions(i) = placed[i];
             Kokkos::deep_copy(run.particles.R.getView(), positions);
-            run.particles.markMomentsDirty();
-            run.particles.updateMoments();
 
             EXPECT_EQ(run.solve().backendSolves, 1u);
 
@@ -649,7 +660,6 @@ namespace opalx::spacecharge {
                     positions(i) *= scale;
                 }
                 Kokkos::deep_copy(particles.R.getView(), positions);
-                particles.updateMoments();
             };
             // Beam-frame cutoff from the particle bounds, as CartesianDomainUpdater derives it.
             auto beamFrameCutoff = [&](Particles& particles) {
@@ -802,8 +812,6 @@ namespace opalx::spacecharge {
                     for (std::size_t i = 0; i < initial.size(); ++i)
                         positions(i) = initial[i];
                     Kokkos::deep_copy(run->particles.R.getView(), positions);
-                    run->particles.markMomentsDirty();
-                    run->particles.updateMoments();
                 }
                 const double pathTranslation = 825.;
                 const CoordinateSystemTrafo solveToTracker(
@@ -851,8 +859,6 @@ namespace opalx::spacecharge {
                 originalR(i)[2] = (static_cast<double>(i) - 1.5) * 1e-12;
             for (auto* run : {&centred, &translated}) {
                 Kokkos::deep_copy(run->particles.R.getView(), originalR);
-                run->particles.markMomentsDirty();
-                run->particles.updateMoments();
             }
             const double pathTranslation = 825.;
             const double coordinateSpacing =
@@ -941,8 +947,6 @@ namespace opalx::spacecharge {
                 EXPECT_EQ(algorithm.solve(context).backendSolves, 0u);
                 EXPECT_EQ(primary.getTotalNum(), primaryCount);
                 EXPECT_EQ(secondary.getTotalNum(), 16u);
-                EXPECT_FALSE(primary.isMomentsDirty());
-                EXPECT_FALSE(secondary.isMomentsDirty());
                 const auto restoredR = Kokkos::create_mirror_view_and_copy(
                         Kokkos::HostSpace(), primary.R.getView());
                 const auto restoredP = Kokkos::create_mirror_view_and_copy(

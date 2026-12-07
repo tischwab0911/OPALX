@@ -4,45 +4,16 @@
 #include "PartBunch/PartBunch.h"
 #include "Utilities/OpalException.h"
 
-namespace {
-    /** @brief Common scalar/device field formula in the sector entrance frame.
-     * grid contains F, dF/dr, dF/dtheta in SI units. Here dt is angular grid
-     * spacing [rad], not a time step, and p is a position [m], not momentum.
-     * Bounds are checked before interpolation. Contributions are added to b [T].
-     * The legacy (x,y,z)->(x,-z,y) rotation makes By positive for positive map F.
-     */
-    template <class V, class C>
-    KOKKOS_INLINE_FUNCTION void field(
-            const V& grid, const C& coils, double rmin, double dr, double dt, int nr, int nt,
-            double radius, double angle, double vmin, double vmax, double scale,
-            const Vector_t<double, 3>& p, Vector_t<double, 3>& b) {
-        const double x = p[0] + radius, z = p[2], r = Kokkos::sqrt(x * x + z * z);
-        const double theta = Kokkos::atan2(z, x);
-        if (theta < 0 || theta >= angle || r < rmin || r > rmin + (nr - 1) * dr || p[1] < vmin
-            || p[1] > vmax)
-            return;
-        const double u = (r - rmin) / dr, v = theta / dt;
-        double by = scale * CyclotronSectorFieldMap::interpolate(grid, 0, u, v, nr, nt);
-        double br = scale * p[1] * CyclotronSectorFieldMap::interpolate(grid, 1, u, v, nr, nt);
-        double bt = scale * p[1] / r * CyclotronSectorFieldMap::interpolate(grid, 2, u, v, nr, nt);
-        for (size_t i = 0; i < coils.extent(0); ++i)
-            coils(i).add(r, p[1], br, by);
-        b[0] += br * x / r - bt * z / r;
-        b[1] += by;
-        b[2] += br * z / r + bt * x / r;
-    }
-}  // namespace
 void CyclotronSector::configure(
         std::shared_ptr<const CyclotronSectorFieldMap> input, int symmetry, double low, double high,
         double factor, const std::vector<CyclotronTrimCoil>& models) {
-    if (!input || symmetry < 2) {
-        throw OpalException("CyclotronSector::configure", "A map and SYM >= 2 are required.");
+    if (!input || symmetry < 1) {
+        throw OpalException("CyclotronSector::configure", "A map and SYM >= 1 are required.");
     }
     map   = std::move(input);
-    angle = 2 * std::acos(-1.0) / symmetry;
-    if (symmetry < 2 || std::abs(map->thetaMin) > 1e-12
-        || std::abs(map->nt * map->dtheta - angle) > 1e-8 || !(low < high)
-        || !std::isfinite(low + high + factor))
+    angle = Physics::two_pi / symmetry;
+    if (std::abs(map->thetaMin) > 1e-12 || std::abs(map->nt * map->dtheta - angle) > 1e-8
+        || !(low < high) || !std::isfinite(low + high + factor))
         throw OpalException("CyclotronSector::configure", "Invalid sector bounds or map symmetry.");
     radius = map->rmin + 0.5 * (map->nr - 1) * map->dr;
     vmin   = low;
@@ -65,9 +36,17 @@ void CyclotronSector::initialise(PartBunch_t* bunch) {
 }
 bool CyclotronSector::isInside(const Vector_t<double, 3>& p) const {
     if (!map) return false;
-    const double r = std::hypot(p[0] + radius, p[2]), theta = std::atan2(p[2], p[0] + radius);
+    const double r     = std::hypot(p[0] + radius, p[2]);
+    const double theta = cyclotron_field::mapAzimuth(std::atan2(p[2], p[0] + radius), angle);
     return r >= map->rmin && r <= map->rmin + (map->nr - 1) * map->dr && theta >= 0 && theta < angle
            && p[1] >= vmin && p[1] <= vmax;
+}
+Kokkos::Array<int, 2> CyclotronSector::interpolationCell(const Vector_t<double, 3>& p) const {
+    const double x = p[0] + radius, z = p[2];
+    const double r     = Kokkos::sqrt(x * x + z * z);
+    const double theta = cyclotron_field::mapAzimuth(Kokkos::atan2(z, x), angle);
+    return CyclotronSectorFieldMap::interpolationCell(
+            (r - map->rmin) / map->dr, theta / map->dtheta, map->nr, map->nt);
 }
 BoundingBox CyclotronSector::getBoundingBoxInLabCoords() const {
     // Conservative box of the entire annulus; valid for arbitrary Mode-A rotations.
@@ -84,8 +63,9 @@ BoundingBox CyclotronSector::getBoundingBoxInLabCoords() const {
 void CyclotronSector::apply(
         const Vector_t<double, 3>& r, const Vector_t<double, 3>&, const double&,
         Vector_t<double, 3>&, Vector_t<double, 3>& b) {
-    field(map->host, hostCoils, map->rmin, map->dr, map->dtheta, map->nr, map->nt, radius, angle,
-          vmin, vmax, scale, r, b);
+    cyclotron_field::field(
+            map->host, hostCoils, map->rmin, map->dr, map->dtheta, map->nr, map->nt, radius, angle,
+            vmin, vmax, scale, r, b);
 }
 void CyclotronSector::apply(const std::shared_ptr<ParticleContainer_t>& pc) {
     const auto grid = map->data;
@@ -96,6 +76,7 @@ void CyclotronSector::apply(const std::shared_ptr<ParticleContainer_t>& pc) {
     const int nr = map->nr, nt = map->nt;
     Kokkos::parallel_for(
             "CyclotronSector::apply", pc->getLocalNum(), KOKKOS_LAMBDA(size_t i) {
-                field(grid, trim, rmin, dr, dt, nr, nt, rm, a, lo, hi, f, r(i), b(i));
+                cyclotron_field::field(
+                        grid, trim, rmin, dr, dt, nr, nt, rm, a, lo, hi, f, r(i), b(i));
             });
 }

@@ -17,11 +17,12 @@
 #include "PartBunch/ParticleContainerTypes.h"
 
 #include "Algorithms/CoordinateSystemTrafo.h"
-#include "Algorithms/DistributionMoments.h"
+#include "Algorithms/CyclotronProbe.h"
 #include "Algorithms/PartData.h"
 #include "Algorithms/Quaternion.hpp"
 #include "PartBunch/BunchStateHandler.h"
 
+#include "Utilities/ExternalFieldScratch.h"
 #include "Utilities/OpalException.h"
 #include "Utilities/Options.h"
 
@@ -46,6 +47,54 @@ template <typename T>
 using ParticleAttrib = ippl::ParticleAttrib<T>;
 
 using size_type = ippl::detail::size_type;
+
+namespace cyclotron_probe::detail {
+    /// The real IPPL attribute: sorting, deletion and MPI migration carry State with its particle.
+    using History = ippl::ParticleAttrib<State>;
+
+    /** @brief Stateless ownership policy keeping history implementation in libopalx.
+     *
+     * ParticleContainer is a header-defined template used by both libopalx and its
+     * executable consumers. Inline construction, resize or default deletion of
+     * History can instantiate its virtual-function table and CUDA storage/migration
+     * methods in both modules. In shared CUDA builds, symbol interposition can then
+     * select an executable helper whose kernel stub was not registered with CUDA,
+     * causing cudaErrorInvalidResourceHandle during resize or MPI serialization.
+     *
+     * A factory alone is insufficient: std::default_delete<History> still places
+     * the delete expression in each consumer's container destructor. This complete,
+     * stateless deleter type lets unique_ptr retain exclusive ownership while its
+     * operator() is defined only in PartBunch.cpp, together with makeHistory() and
+     * initializeHistory(). Keep all three definitions out of line so the normal
+     * attribute lifecycle is instantiated inside libopalx.
+     *
+     * This policy adds no per-particle state. The pointee remains IPPL's registered
+     * History attribute, with its existing data layout and migration methods.
+     */
+    struct HistoryDeleter {
+        void operator()(History* history) const;
+    };
+
+    /// Exclusive owner; IPPL retains non-owning base pointers to the registered attribute.
+    using HistoryPtr = std::unique_ptr<History, HistoryDeleter>;
+
+    /** @brief Construct history storage in the library that owns its CUDA kernels.
+     * The caller registers the returned attribute with IPPL before initialization.
+     */
+    HistoryPtr makeHistory();
+
+    /** @brief Allocate and reset a newly registered history attribute.
+     * @pre addAttribute() has bound the attribute to the container's live particle count;
+     *      getView() dereferences that count to select the live range.
+     * @param history New attribute whose active entries have no previous probe endpoint.
+     * @param capacity Allocated particle capacity (R.size()), possibly larger than the live count.
+     *
+     * Resize uses the existing preserving operation; reset covers only the live range.
+     * Later IPPL growth must preserve armed histories, so this reset helper is only
+     * for initial registration, never for extending an existing history.
+     */
+    void initializeHistory(History& history, size_type capacity);
+}  // namespace cyclotron_probe::detail
 
 #include "Processes/GlobalProcesses/GlobalProcess.h"
 
@@ -189,6 +238,37 @@ public:
     /// (enabled per beam when the BEAM has POLARIZATION set).
     bool hasSpin() const { return spinEnabled_m; }
 
+    /** @brief Return the independent per-particle history for one probe index.
+     * Crossing interpolation needs a particle's previous endpoint even after IPPL
+     * changes its local array index or owning rank. Registering History alongside
+     * R/P/ID makes sorting, deletion and migration keep these records aligned.
+     * Histories remain in laboratory coordinates when the tracking frame changes;
+     * update() uses stable IDs to recognize reused/new particle slots.
+     *
+     * The factory and custom owner preserve the shared-library CUDA boundary
+     * documented by cyclotron_probe::detail::HistoryDeleter. Keep allocation,
+     * initialization and deletion in those out-of-line helpers.
+     */
+    ParticleAttrib<cyclotron_probe::State>& probeHistory(std::size_t index) {
+        while (probeHistories_m.size() <= index) {
+            auto attribute = cyclotron_probe::detail::makeHistory();
+            // Bind the live count before initializeHistory() obtains a getView() subview.
+            this->addAttribute(*attribute);
+            cyclotron_probe::detail::initializeHistory(*attribute, this->R.size());
+            probeHistories_m.push_back(std::move(attribute));
+        }
+        return *probeHistories_m[index];
+    }
+
+private:
+    std::vector<cyclotron_probe::detail::HistoryPtr> probeHistories_m;
+    ExternalFieldScratch externalFieldScratch_m;
+
+public:
+    /// Transient field workspace shared by successive elements of this container.
+    /// Independent containers own independent storage; this is not particle state.
+    ExternalFieldScratch& externalFieldScratch() { return externalFieldScratch_m; }
+
     ParticleContainer(
             Mesh_t<Dim>& mesh, FieldLayout_t<Dim>& FL, bool spinEnabled = false,
             LayoutType layoutType = LayoutType::Spatial, T overlapCutoff = 0.0,
@@ -203,7 +283,6 @@ public:
           qmStorageMode_m(
                   Options::useQMAttributes ? QMStorageMode::Attributes
                                            : QMStorageMode::SingleValue),
-          distMoments_m(),
           QView_m("ParticleContainer::QView_m", 1),
           MView_m("ParticleContainer::MView_m", 1),
           spinEnabled_m(spinEnabled) {
@@ -214,7 +293,10 @@ public:
         Kokkos::deep_copy(MView_m, 0.0);
     }
 
-    ~ParticleContainer() {}
+    ~ParticleContainer() {
+        // Finish borrowed scratch users while all particle attributes are alive.
+        externalFieldScratch_m.release();
+    }
 
     void registerAttributes() {
         // register the particle attributes
@@ -234,6 +316,17 @@ public:
         }
     }
 
+    /** Scratch Cartesian positions registered lazily so OPEN-style spatial migration
+     * carries them with every other particle attribute. No allocation for other solvers. */
+    ippl::ParticleAttrib<ippl::Vector<T, Dim>>& migrationPositions() {
+        if (!migrationPositions_m) {
+            migrationPositions_m = std::make_unique<ippl::ParticleAttrib<ippl::Vector<T, Dim>>>();
+            this->addAttribute(*migrationPositions_m);
+            migrationPositions_m->create(0);
+        }
+        return *migrationPositions_m;
+    }
+
     void setupBCs(ippl::BC particleBC) { this->setParticleBC(particleBC); }
 
     /// Apply coordinate transform to local particles: translate R, rotate P, E, B and Pol.
@@ -246,7 +339,6 @@ public:
         if (spinEnabled_m) {
             trafo.rotateBunchTo(this->Pol.getView(), nLoc);
         }
-        markMomentsDirty();
     }
     SpatialLayout_t& getPL() {
         return overlapLayout_m ? static_cast<SpatialLayout_t&>(*overlapLayout_m) : *spatialLayout_m;
@@ -320,126 +412,9 @@ public:
         // no back-reference to the handler is needed. The handler itself
         // manages bunch-wide state, which ParticleContainer never touches.
         containerState_m = handler->registerContainer();
-        distMoments_m.setContainerState(containerState_m);
     }
-
-    // -- per-container state pass-throughs --------------------------------
-    // Thin wrappers around the slot's own API so callers don't need to reach
-    // into `containerState_m` directly.
 
     bool isUnitlessPositions() const { return containerState_m->unitlessPositions; }
-
-    bool isMomentsDirty() const { return containerState_m->momentsDirty; }
-    void markMomentsDirty() { containerState_m->markMomentsDirty(); }
-    void markMomentsClean() { containerState_m->markMomentsClean(); }
-
-    void updateMoments() {
-        /*
-        Quick check that this container was registered with a BunchStateHandler. If not, throw an
-        error. This seems to be an easy to make error when interacting (e.g. through unit tests)
-        with the ParticleContainer.
-        */
-        if (!containerState_m) {
-            throw OpalException(
-                    "ParticleContainer::updateMoments",
-                    "BunchStateHandler not set in ParticleContainer (containerState is null).");
-        }
-
-        size_t Np = this->getTotalNum();
-        Np = (Np == 0) ? 1 : Np;  // only used for normalization in the moments class --> avoid
-                                  // division by zero
-
-        size_t Nlocal = this->getLocalNum();
-
-        distMoments_m.computeMoments(this->R.getView(), this->P.getView(), getMView(), Np, Nlocal);
-
-        if (spinEnabled_m) {
-            distMoments_m.computePolarizationMoments(Pol.getView(), Np, Nlocal);
-        }
-    }
-
-    void setEnergyReferenceMass(double referenceMassGeV, bool rescaleToReference = true) {
-        distMoments_m.setEnergyReferenceMass(referenceMassGeV, rescaleToReference);
-    }
-
-    Vector_t<double, 3> getMeanP() const { return distMoments_m.getMeanMomentum(); }
-
-    Vector_t<double, 3> getRmsP() const { return distMoments_m.getStandardDeviationMomentum(); }
-
-    Vector_t<double, 3> getMeanR() const { return distMoments_m.getMeanPosition(); }
-
-    Vector_t<double, 3> getRmsR() const { return distMoments_m.getStandardDeviationPosition(); }
-
-    Vector_t<double, 3> getRmsRP() const { return distMoments_m.getStandardDeviationRP(); }
-
-    /// Mean polarization vector across the bunch: $\langle \vec P \rangle$.
-    /// Returns the zero vector when the container does not track spin (the
-    /// moments are then never computed and stay zeroed by reset()).
-    Vector_t<double, 3> getMeanPol() const { return distMoments_m.getMeanPolarization(); }
-
-    /// Per-component RMS of the polarization vector across the bunch.
-    /// Defined as $\sqrt{\langle P_i^2\rangle - \langle P_i\rangle^2}$. Returns
-    /// the zero vector when the container does not track spin.
-    Vector_t<double, 3> getRmsPol() const {
-        return distMoments_m.getStandardDeviationPolarization();
-    }
-
-    /// Magnitude of the mean polarization vector, $|\langle \vec P \rangle|$.
-    /// This is the standard depolarization observable — distinct from
-    /// $\langle |\vec P|\rangle$.
-    double getMeanPolMagnitude() const {
-        const Vector_t<double, 3> mean = getMeanPol();
-        return Kokkos::sqrt(mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]);
-    }
-
-    void computeMinMaxR() {
-        size_t Nlocal = this->getLocalNum();
-        distMoments_m.computeMinMaxPosition(this->R.getView(), Nlocal);
-    }
-
-    Vector_t<double, 3> getMinR() const { return distMoments_m.getMinPosition(); }
-
-    Vector_t<double, 3> getMaxR() const { return distMoments_m.getMaxPosition(); }
-
-    matrix6x6_t getCovMatrix() const { return distMoments_m.getMoments6x6(); }
-
-    double getMeanKineticEnergy() const { return distMoments_m.getMeanKineticEnergy(); }
-
-    double getStdKineticEnergy() const { return distMoments_m.getStdKineticEnergy(); }
-
-    Vector_t<double, 6> getMeans() const { return distMoments_m.getMeans(); }
-
-    Vector_t<double, 6> getCentroid() const { return distMoments_m.getCentroid(); }
-
-    Vector_t<double, 3> getNormEmit() const { return distMoments_m.getNormalizedEmittance(); }
-
-    Vector_t<double, 3> getGeometricEmit() const { return distMoments_m.getGeometricEmittance(); }
-
-    double getDx() const { return distMoments_m.getDx(); }
-
-    double getDDx() const { return distMoments_m.getDDx(); }
-
-    double getDy() const { return distMoments_m.getDy(); }
-
-    double getDDy() const { return distMoments_m.getDDy(); }
-
-    double getDebyeLength() const { return distMoments_m.getDebyeLength(); }
-
-    double getMeanGammaZ() const { return distMoments_m.getMeanGammaZ(); }
-
-    double getTemperature() const { return distMoments_m.getTemperature(); }
-
-    double getPlasmaParameter() const { return distMoments_m.getPlasmaParameter(); }
-
-    double computeDebyeLength(double density) {
-        size_t Np = this->getTotalNum();
-        Np = (Np == 0) ? 1 : Np;  // only used for normalization in the moments class --> avoid
-                                  // division by zero
-
-        size_t Nlocal = this->getLocalNum();
-        distMoments_m.computeDebyeLength(this->P.getView(), Np, Nlocal, density);
-        return distMoments_m.getDebyeLength();
-    }
 
     /**
      * @brief Set particle charge for the active Q storage mode.
@@ -542,13 +517,7 @@ public:
     void setRefPartP(const Vector_t<double, Dim>& refPartP) { refPartP_m = refPartP; }
 
     /// @brief Set reference particle data.
-    void setReference(const PartData* ref) {
-        reference_m = ref;
-        if (reference_m) {
-            // PartData mass is stored in eV; DistributionMoments expects GeV.
-            setEnergyReferenceMass(reference_m->getM() * Units::eV2GeV, true);
-        }
-    }
+    void setReference(const PartData* ref) { reference_m = ref; }
 
     /// @brief Get reference particle data.
     const PartData* getReference() const { return reference_m; }
@@ -755,36 +724,18 @@ public:
     }
 
     /**
-     * @brief Mark particles whose position is more than sigmasAway standard deviations
-     *        from the bunch mean in any spatial dimension.
+     * @brief Mark particles whose position lies outside the box [@p lower, @p upper].
      *
-     * Recomputes distribution moments, then ORs the outlier decision into
-     * InvalidMask. Deletion is intentionally deferred to deleteInvalidParticles().
+     * ORs the outside decision into InvalidMask; deletion is deferred to deleteInvalidParticles().
+     * Collective.
      *
-     * @param sigmasAway Number of standard deviations defining the boundary.
      * @return Global number of newly marked particles (across all MPI ranks).
      */
-    size_type markParticlesOutside(double sigmasAway) {
-        size_type nLocal = this->getLocalNum();
-
-        if (nLocal == 0 && this->getTotalNum() == 0) return 0;
-        if (sigmasAway <= 0.0) return 0;
-
-        // Force fresh moments: cached values may not reflect the exact particle state at this
-        // point because emission or migration can shift R between statistics updates.
-        // Safety-critical deletion always recomputes.
-        markMomentsDirty();
-        updateMoments();
-
-        Vector_t<double, Dim> meanR = getMeanR();
-        Vector_t<double, Dim> rmsR  = getRmsR();
-
-        double lb0 = meanR[0] - sigmasAway * rmsR[0];
-        double lb1 = meanR[1] - sigmasAway * rmsR[1];
-        double lb2 = meanR[2] - sigmasAway * rmsR[2];
-        double ub0 = meanR[0] + sigmasAway * rmsR[0];
-        double ub1 = meanR[1] + sigmasAway * rmsR[1];
-        double ub2 = meanR[2] + sigmasAway * rmsR[2];
+    size_type markParticlesOutside(
+            const Vector_t<double, Dim>& lower, const Vector_t<double, Dim>& upper) {
+        const size_type nLocal = this->getLocalNum();
+        const double lb0 = lower[0], lb1 = lower[1], lb2 = lower[2];
+        const double ub0 = upper[0], ub1 = upper[1], ub2 = upper[2];
 
         auto invalid = InvalidMask.getView();
         auto Rview   = this->R.getView();
@@ -893,7 +844,6 @@ public:
             this->setLocalNum(numParticles);
         }
         this->create(numParticles > local ? numParticles - local : 0, true);
-        markMomentsDirty();
     }
 
     void allocateParticles(size_type numParticles) {
@@ -1032,11 +982,6 @@ public:
         // destroy edits the InvalidMask while using it is not a problem.
         Base::destroy(invalid, localDestroyNum);
 
-        // Mark moments dirty only if there were changes globally.
-        if (globalDestroyNum > 0) {
-            markMomentsDirty();
-        }
-
         // Reset particle mask after deletion.
         InvalidMask = false;
         Kokkos::fence();
@@ -1051,12 +996,11 @@ public:
     }
 
 private:
+    std::unique_ptr<ippl::ParticleAttrib<ippl::Vector<T, Dim>>> migrationPositions_m;
     std::unique_ptr<SpatialLayout_t> spatialLayout_m;
     std::unique_ptr<P3MLayout_t> overlapLayout_m;
 
     QMStorageMode qmStorageMode_m = QMStorageMode::SingleValue;
-
-    DistributionMoments distMoments_m;
 
     /// Per-container state slot allocated by the handler at `setBunchStateHandler`.
     /// Owned here as the only strong reference; the handler keeps a weak_ptr, so

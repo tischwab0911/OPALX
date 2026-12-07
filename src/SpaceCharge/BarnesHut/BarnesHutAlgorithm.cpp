@@ -1945,7 +1945,6 @@ namespace opalx::spacecharge {
         copyBackParticles(
                 *bh_m, *primary_m, sign, stretch, treeFold(), allSources,
                 config_m.kinematics == BarnesHutKinematics::Particle);
-        primary_m->markMomentsDirty();
     }
 
     template <class Precision>

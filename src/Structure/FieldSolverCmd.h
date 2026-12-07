@@ -37,34 +37,40 @@ enum class FieldSolverCmdType : short {
     CG     = 2,
     P3M    = 3,
     FFT2D5 = 4,
-    BH     = 5
+    KV     = 5,
+    BH     = 6
 };
 
 // The attributes of class FieldSolverCmd.
 namespace FIELDSOLVER {
     enum {
-        TYPE,          // The field solver name
-        BINS,          // Name of BINNING definition or NONE
-        NX,            // mesh size in x
-        NY,            // mesh size in y
-        NZ,            // mesh size in z
-        PARFFTX,       // parallelized grid in x
-        PARFFTY,       // parallelized grid in y
-        PARFFTZ,       // parallelized grid in z
-        BCFFTX,        // Poisson-domain boundary in x
-        BCFFTY,        // Poisson-domain boundary in y
-        BCFFTZ,        // Poisson-domain boundary in z
-        GREENSF,       // Green function for OPEN; P3M selects its kernel internally
-        P3MRCUT,       // P3M particle-particle cutoff radius [m]
-        P3MRCUTCELLS,  // P3M cutoff in units of the largest mesh spacing
-        BBOXINCR,      // how much the boundingbox is increased
-        PIPEMODE,      // One of OPEN, CIRCULAR, PLATES, NONE [FFT2D5 only]
-        BEAMR,         // Beam radius in metres [FFT2D5 only]
-        CLOSEDRING,    // TRUE if the ring is closed [FFT2D5 only]
-        PIPESIZEX,     // Size of the pipe in meters in the transverse direction [FFT2D5 only]
-        PIPESIZEY,     // Size of the pipe in meters in the vertical direction [FFT2D5 only]
-        REFPATHFNAME,  // Reference path file name [FFT2D5 only]
+        TYPE,           // The field solver name
+        BINS,           // Name of BINNING definition or NONE
+        NX,             // mesh size in x
+        NY,             // mesh size in y
+        NZ,             // mesh size in z
+        PARFFTX,        // parallelized grid in x
+        PARFFTY,        // parallelized grid in y
+        PARFFTZ,        // parallelized grid in z
+        BCFFTX,         // Poisson-domain boundary in x
+        BCFFTY,         // Poisson-domain boundary in y
+        BCFFTZ,         // Poisson-domain boundary in z
+        GREENSF,        // Green function for OPEN; P3M selects its kernel internally
+        P3MRCUT,        // P3M particle-particle cutoff radius [m]
+        P3MRCUTCELLS,   // P3M cutoff in units of the largest mesh spacing
+        REPEATS,        // shifted kernel copies on each side along z [OPEN, P3M]
+        REPEATSPACING,  // lab-frame spacing of the copies in metres [OPEN, P3M]
+        PERIODICBOX,    // edge length of a fixed all-periodic cube [m]; zero follows the particles
+        BBOXINCR,       // how much the boundingbox is increased
+        FFT2D5MODEL,    // Explicit FFT2D5 model identity; ORIGINAL is currently supported
+        PIPEMODE,       // One of OPEN, CIRCULAR, PLATES, NONE [FFT2D5 only]
+        BEAMR,          // Beam radius in metres [FFT2D5 only]
+        CLOSEDRING,     // TRUE if the ring is closed [FFT2D5 only]
+        PIPESIZEX,      // Size of the pipe in meters in the transverse direction [FFT2D5 only]
+        PIPESIZEY,      // Size of the pipe in meters in the vertical direction [FFT2D5 only]
+        REFPATHFNAME,   // Reference path file name [FFT2D5 only]
         SCATTERLONGITUDINALLY,  // Scatter charge between longitudinal slices [FFT2D5 only]
+        CURRENT,                // Explicit coasting current magnitude [A], KV only.
         BHTHETA,                // Barnes-Hut multipole acceptance angle [BH only]
         BHSOFTENING,            // Barnes-Hut Plummer-like softening length in metres [BH only]
         BHLEAFH,                // Use the octree leaf size as per-particle softening [BH only]
@@ -83,7 +89,11 @@ namespace FIELDSOLVER {
     };
 }
 
-/** @brief Parsed FIELDSOLVER attributes; solver compatibility is validated in SpaceCharge. */
+/** @brief Parsed FIELDSOLVER attributes; compatibility is validated in SpaceCharge.
+ * TYPE=KV selects the transverse infinite-coasting linear RMS closure. CURRENT is
+ * an explicit magnitude [A], equal to the source KV MATCH current. It is independent
+ * of BCHARGE and longitudinal sample widths. Mesh/PIC/pipe/image controls are rejected.
+ */
 class FieldSolverCmd : public Definition {
 public:
     /// Exemplar constructor.
@@ -98,15 +108,20 @@ public:
     static FieldSolverCmd* find(const std::string& name);
 
     std::string getType() const;
+    double getCoastingCurrent() const;
     std::string getBinsName() const;
     BinningCmd* getBinningCmd() const;
     std::string getGreensFunction() const;
     double getP3MCutoff() const;
     /// P3M cutoff in units of the largest mesh spacing (default 2 when RCUT is not given).
     double getP3MCutoffCells() const;
+    double getPeriodicBox() const;
     /// Whether RCUT or RCUT_CELLS was set in the input, rather than left at its default.
     bool hasP3MCutoff() const;
     bool hasP3MCutoffCells() const;
+    /// Copies of the bunch field on each side along z (REPEATS) and their spacing [m].
+    int getRepeatCount() const;
+    double getRepeatSpacing() const;
 
     /// Returns solver boundary conditions handler object.
     BCHandler<3> constructBCHandler() const;
@@ -142,6 +157,13 @@ public:
 
     Inform& printInfo(Inform& os) const;
 
+    /// Return the configured FFT2D5 identity; ORIGINAL is the default and only supported model.
+    std::string getFFT2D5Model() const;
+    /// Whether FFT2D5MODEL was explicitly supplied rather than inherited from its default.
+    bool hasFFT2D5Model() const;
+    /** @brief Set a predefined FFT2D5 model identity.
+     * @param model ORIGINAL; invalid predefined values are rejected by attribute validation. */
+    void setFFT2D5Model(const std::string& model);
     std::string getPipeMode() const;
     double getBeamRadius() const;
     bool getClosedRing() const;

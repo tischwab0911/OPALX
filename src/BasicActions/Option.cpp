@@ -371,7 +371,10 @@ Option::Option()
             writeBendTrajectories);
 
     itsAttr[VERSION] = Attributes::makeReal(
-            "VERSION", "Version of OPAL for which input file was written", version);
+            "VERSION",
+            "Optional OPALX release the input was written for, as major * 10000 + minor * 100 "
+            "(10100 for 1.1). Default: this release",
+            version);
 
     itsAttr[MEMORYDUMP] =
             Attributes::makeBool("MEMORYDUMP", "If true, write memory to SDDS file", memoryDump);
@@ -405,7 +408,7 @@ Option::Option()
     itsAttr[AGGRESSIVE_STATE_SYNC] = Attributes::makeBool(
             "AGGRESSIVE_STATE_SYNC",
             "If true, every mutation of the shared BunchStateHandler flags "
-            "(moments-dirty, unitless-positions, emitting-now) "
+            "(unitless-positions, emitting-now) "
             "performs an MPI allreduce so that all ranks converge to the same "
             "value. Guards against rank-local divergence at the cost of an extra "
             "collective on every state change. Default: false.",
